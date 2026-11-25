@@ -2,8 +2,10 @@
 
 Safe Rust bindings to the MIT Kerberos GSSAPI library, as kuipa uses it.
 
-* Accepting and initiating security contexts, including one-message
-  contexts with channel bindings
+* Accepting and initiating security contexts: one-shot helpers, including
+  one-message contexts with channel bindings, and `GssServerContext` /
+  `GssClientContext` for multi-round exchanges (SPNEGO fallback, IAKERB,
+  NTLM inside SPNEGO via `GssClientContext::new_spnego`)
 * Server credentials from a keytab, and S4U2Self and S4U2Proxy
   credentials
 * Pseudo-random function (PRF) output from an established context
@@ -15,7 +17,7 @@ Safe Rust bindings to the MIT Kerberos GSSAPI library, as kuipa uses it.
 let cred = kuipa_gssapi::GssServerCred::acquire("HTTP", "/etc/httpd/http.keytab")?;
 match kuipa_gssapi::accept_token(&cred, &token, None)? {
     kuipa_gssapi::AcceptStep::Complete { out_token, principal } => { /* authenticated */ }
-    kuipa_gssapi::AcceptStep::Continue { .. } => { /* needs another round trip: refuse */ }
+    kuipa_gssapi::AcceptStep::Continue { .. } => { /* another round trip: use GssServerContext */ }
 }
 ```
 

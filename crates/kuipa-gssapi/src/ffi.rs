@@ -135,6 +135,17 @@ pub(crate) fn gss_mech_krb5() -> GssOidDesc {
     }
 }
 
+// SPNEGO mechanism OID: 1.3.6.1.5.5.2
+static GSS_MECH_SPNEGO_OID_BYTES: [u8; 6] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
+
+/// OID descriptor for SPNEGO (RFC 4178).
+pub(crate) fn gss_mech_spnego() -> GssOidDesc {
+    GssOidDesc {
+        length: 6,
+        elements: GSS_MECH_SPNEGO_OID_BYTES.as_ptr().cast_mut().cast(),
+    }
+}
+
 // NT_HOSTBASED_SERVICE OID: 1.3.6.1.5.6.2 (DER encoding: 2b 06 01 05 06 02)
 static GSS_C_NT_HOSTBASED_SERVICE_OID_BYTES: [u8; 6] = [0x2b, 0x06, 0x01, 0x05, 0x06, 0x02];
 

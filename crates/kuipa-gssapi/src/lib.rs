@@ -22,8 +22,9 @@
 //!         // `out_token` is the optional mutual-auth response (may be empty)
 //!     }
 //!     kuipa_gssapi::AcceptStep::Continue { .. } => {
-//!         // The mechanism wants another round trip, which this crate does
-//!         // not carry across calls: refuse the request.
+//!         // The mechanism wants another round trip, which `accept_token`
+//!         // does not carry across calls: refuse the request, or use a
+//!         // [`GssServerContext`] kept for the connection.
 //!     }
 //! }
 //! ```
@@ -1361,11 +1362,12 @@ fn acquire_initiator_from_ccache(ccache_name: &CStr) -> Result<ffi::GssCredIdT, 
 /// Drop releases the context handle via `gss_delete_sec_context` and the target
 /// name via `gss_release_name`.
 #[derive(Debug)]
-pub(crate) struct GssClientContext {
+pub struct GssClientContext {
     raw: ffi::GssCtxIdT,
     target_name: GssName,
-    /// Use the Kerberos V5 mechanism directly instead of SPNEGO.
-    krb5: bool,
+    /// The mechanism to request; `None` is the library default (Kerberos V5
+    /// on MIT).
+    mech: Option<fn() -> ffi::GssOidDesc>,
 }
 
 // SAFETY: moving a partially-initialised context to another thread is safe —
@@ -1398,7 +1400,7 @@ impl GssClientContext {
     ///
     /// - [`GssError::Nul`] — `target_service` contains a NUL byte.
     /// - [`GssError::Gss`] — `gss_import_name` rejected the name.
-    pub(crate) fn new(target_service: &str) -> Result<Self, GssError> {
+    pub fn new(target_service: &str) -> Result<Self, GssError> {
         Self::with_name_type(target_service, &ffi::gss_c_nt_hostbased_service())
     }
 
@@ -1408,12 +1410,25 @@ impl GssClientContext {
         Ok(GssClientContext {
             raw: ffi::GSS_C_NO_CONTEXT,
             target_name,
-            krb5: false,
+            mech: None,
         })
     }
 
-    /// Like [`new`](Self::new), but with the Kerberos V5 mechanism itself
-    /// rather than SPNEGO: without mutual authentication the initiator's
+    /// Like [`new`](Self::new), but with SPNEGO (RFC 4178), as HTTP
+    /// Negotiate (RFC 4559) expects: it falls back to any other mechanism
+    /// both sides have (e.g. NTLM) and may take several round-trips.
+    ///
+    /// # Errors
+    ///
+    /// As for [`new`](Self::new).
+    pub fn new_spnego(target_service: &str) -> Result<Self, GssError> {
+        let mut ctx = Self::new(target_service)?;
+        ctx.mech = Some(ffi::gss_mech_spnego);
+        Ok(ctx)
+    }
+
+    /// Like [`new`](Self::new), but always with the Kerberos V5 mechanism
+    /// itself: without mutual authentication the initiator's
     /// context is then established by its first token, so both sides can
     /// call [`pseudo_random`](Self::pseudo_random) after one message.
     /// `target` is a host-based name (`service@host`) or, if it contains a
@@ -1430,7 +1445,7 @@ impl GssClientContext {
             ffi::gss_c_nt_hostbased_service()
         };
         let mut ctx = Self::with_name_type(target, &name_type)?;
-        ctx.krb5 = true;
+        ctx.mech = Some(ffi::gss_mech_krb5);
         Ok(ctx)
     }
 
@@ -1464,7 +1479,7 @@ impl GssClientContext {
     ///
     /// - [`GssError::Gss`] — `gss_init_sec_context` returned a status
     ///   other than `GSS_S_COMPLETE` or `GSS_S_CONTINUE_NEEDED`.
-    pub(crate) fn step(
+    pub fn step(
         &mut self,
         cred: &GssClientCred,
         input_token: Option<&[u8]>,
@@ -1499,12 +1514,8 @@ impl GssClientContext {
         let mut output_buf = ffi::gss_c_no_buffer();
         let mut ret_flags: ffi::OmUint32 = 0;
         let mut time_rec: ffi::OmUint32 = 0;
-        let krb5_oid = ffi::gss_mech_krb5();
-        let mech: *const ffi::GssOidDesc = if self.krb5 {
-            &raw const krb5_oid
-        } else {
-            ptr::null() // default (SPNEGO)
-        };
+        let mech_oid = self.mech.map(|oid| oid());
+        let mech: *const ffi::GssOidDesc = mech_oid.as_ref().map_or(ptr::null(), ptr::from_ref);
 
         // SAFETY: cred.raw is a live initiator credential; self.target_name was set
         // by gss_import_name and is retained for the struct's lifetime; self.raw
@@ -1517,7 +1528,7 @@ impl GssClientContext {
                 cred.raw,
                 &raw mut self.raw,
                 self.target_name.0,
-                mech, // null or krb5_oid, which lives until after this call
+                mech, // null or mech_oid, which lives until after this call
                 // No GSS_C_MUTUAL_FLAG: all callers use HTTPS where TLS
                 // already provides server authentication.  Requesting mutual
                 // auth forces a two-leg AP-REQ/AP-REP exchange; the IPA
@@ -1573,9 +1584,10 @@ pub enum AcceptStep {
         /// Authenticated client principal.
         principal: String,
     },
-    /// The mechanism needs another round-trip, which this crate does not
-    /// carry across calls (the context is dropped).  Callers treat it as a
-    /// failed exchange.
+    /// The mechanism needs another round-trip: send `out_token` to the peer
+    /// and feed its reply to the same [`GssServerContext`].  The one-shot
+    /// helpers ([`accept_token`] and friends) drop the context, so their
+    /// callers treat this as a failed exchange.
     Continue {
         /// Token the peer would have been sent, possibly empty.
         out_token: Vec<u8>,
@@ -1584,19 +1596,26 @@ pub enum AcceptStep {
 
 /// In-progress GSSAPI server-side security context for multi-round-trip exchange.
 ///
-/// Wraps the partially-initialized `gss_ctx_id_t` produced when
-/// `gss_accept_sec_context` returns `GSS_S_CONTINUE_NEEDED`.  Call
-/// [`GssServerContext::step`] with the client's next token to advance the exchange.
+/// Holds the `gss_ctx_id_t` across `gss_accept_sec_context` calls.  Create one
+/// with [`GssServerContext::new`] and call [`GssServerContext::step`] with each
+/// client token until it returns [`AcceptStep::Complete`]; discard it after
+/// completion or an error.
 ///
 /// Drop releases the context handle via `gss_delete_sec_context`.
 #[derive(Debug)]
-pub(crate) struct GssServerContext {
+pub struct GssServerContext {
     raw: ffi::GssCtxIdT,
 }
 
 // SAFETY: moving a partially-initialized server context to another thread is
 // safe — only one thread ever calls step() at a time (no Sync impl).
 unsafe impl Send for GssServerContext {}
+
+impl Default for GssServerContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Drop for GssServerContext {
     fn drop(&mut self) {
@@ -1616,23 +1635,31 @@ impl Drop for GssServerContext {
 }
 
 impl GssServerContext {
-    /// Advance the server-side SPNEGO exchange by one step.
+    /// A context awaiting the client's first token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            raw: ffi::GSS_C_NO_CONTEXT,
+        }
+    }
+
+    /// Advance the server-side exchange by one step.
     ///
     /// `input_token` is the SPNEGO/Kerberos token from the client's
     /// `Authorization: Negotiate` header (base64-decoded).
     /// `channel_binding` should be the `tls-server-end-point` bytes (RFC 5929 §4)
     /// or `None`.
     ///
-    /// Consumes `self`; on [`AcceptStep::Continue`] the new [`GssServerContext`]
-    /// inside the variant must be stored for the next call.
+    /// On [`AcceptStep::Continue`] keep `self` and pass it the client's next
+    /// token.
     ///
     /// # Errors
     ///
     /// - [`GssError::Gss`] — `gss_accept_sec_context` rejected the token.
     /// - [`GssError::Gss`] — the principal name could not be converted.
     /// - [`GssError::InvalidUtf8`] — the principal name is not valid UTF-8.
-    pub(crate) fn step(
-        self,
+    pub fn step(
+        &mut self,
         cred: &GssServerCred,
         input_token: &[u8],
         channel_binding: Option<&[u8]>,
@@ -1646,7 +1673,7 @@ impl GssServerContext {
     /// [`pseudo_random`] output for input `prf.0`, taken before the context
     /// is released.
     fn step_prf(
-        mut self,
+        &mut self,
         cred: &GssServerCred,
         input_token: &[u8],
         channel_binding: Option<&[u8]>,
@@ -1717,7 +1744,7 @@ impl GssServerContext {
                 let derived = prf
                     .map(|(input, len)| pseudo_random(self.raw, input, len))
                     .transpose()?;
-                // self goes out of scope here; Drop deletes self.raw.
+                // Drop deletes self.raw.
                 Ok((
                     AcceptStep::Complete {
                         out_token,
@@ -1740,7 +1767,7 @@ impl GssServerContext {
                     // SAFETY: src_name is valid.
                     unsafe { ffi::gss_release_name(&raw mut minor, &raw mut src_name) };
                 }
-                // self goes out of scope here; Drop deletes self.raw.
+                // Drop deletes self.raw.
                 Err(GssError::gss("gss_accept_sec_context", major, error_minor))
             }
         }
@@ -1829,9 +1856,9 @@ pub enum InitStep {
     /// The exchange is complete after the first token.  Encode `token` as
     /// `Authorization: Negotiate <base64>` and send it.
     Complete(Vec<u8>),
-    /// The mechanism needs at least one more round-trip, which this crate
-    /// does not carry across calls (the context is dropped).  Callers treat
-    /// it as a failed exchange.
+    /// The mechanism needs at least one more round-trip, which this
+    /// one-shot call does not carry (the context is dropped; use a
+    /// [`GssClientContext`] for that).  Callers treat it as a failed exchange.
     Continue {
         /// The first token, which the peer cannot complete the exchange with.
         token: Vec<u8>,
@@ -1885,8 +1912,8 @@ pub fn impersonate_with_server_cred(
 ///
 /// Returns [`InitStep::Complete`] when the token is ready to send and no
 /// further steps are expected.  Returns [`InitStep::Continue`] when the
-/// mechanism (e.g. IAKERB) requires additional round-trips, which are not
-/// supported.
+/// mechanism (e.g. IAKERB) requires additional round-trips; drive a
+/// [`GssClientContext`] for those.
 ///
 /// # Errors
 ///
