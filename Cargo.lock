@@ -1302,9 +1302,9 @@ dependencies = [
 
 [[package]]
 name = "native-ossl"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02cbcbaf25a246a001742da3453f22ee9dc0b6d0cbcc7331ac7f6ae2ca9948cd"
+checksum = "ebfe1af557dac921b1d5917ff934ee0e8f720780ab0937a6e47a3af78bb7b0ed"
 dependencies = [
  "log",
  "native-ossl-sys",
@@ -1312,9 +1312,9 @@ dependencies = [
 
 [[package]]
 name = "native-ossl-sys"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "044005ebce6186fba5b56f3bb86c93642cd1af2c01c549ffb579bb3a378f81c1"
+checksum = "ba384376661b930ee9451860ae12aad19a6009ce195820d1eda8fbfa3d63cb44"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -1628,9 +1628,9 @@ dependencies = [
 
 [[package]]
 name = "ring-native-ossl"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f759f83193a4273a2bbb6ed837bb5bf19046b5245a92a151e9c3bb71f2323ce"
+checksum = "4dd8339971095ce0482eee5c824d8b3c1481cd7a72155550c68dee74bca256f4"
 dependencies = [
  "log",
  "native-ossl",
@@ -1680,9 +1680,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-native-ossl"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fc7ca027770dfd4b570c1d0dc01f40f0688464e2f01156e6c1d0d799aa684a7"
+checksum = "068c25d643090844168731327ac547b094d2d113c1da740309d53a17dd3c5073"
 dependencies = [
  "log",
  "native-ossl",
@@ -1980,9 +1980,9 @@ dependencies = [
 
 [[package]]
 name = "synta"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5724defccbbe85b6e00679012e825ef45487ba8c3cf3da44a94bf41fa91a698"
+checksum = "4ab845e140eff2db035c44b7b54eb0ee191efae3299ceb6b5ac237ba0b88fb3b"
 dependencies = [
  "smallvec",
  "synta-derive",
@@ -1990,9 +1990,9 @@ dependencies = [
 
 [[package]]
 name = "synta-certificate"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27514312f1391a4b6e35b2490a3541932bde03b7480e2b6aee9366640ed5d41d"
+checksum = "c2ebb017fa731af2fc0e41ccdd9b2d4d567247c263d05bf63b7ca307d33aa010"
 dependencies = [
  "cryptoki",
  "log",
@@ -2004,15 +2004,15 @@ dependencies = [
 
 [[package]]
 name = "synta-codegen"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "493c4945cfa8bf018da8e5b5ed6f7f7467f9aaee4f537d4b6dc00b1d2bf22acb"
+checksum = "7846bbc1e7ce74dc8cd41a7deb48404fc67934d111f56258351d287aef78e058"
 
 [[package]]
 name = "synta-derive"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "930f1c4b85c04e6cd1929f067822c2d233c739d12786f60040e8e808fe7a3cd1"
+checksum = "6208ad28404be194213cdec6bffc573ef164a28bae749644f3baf0516158a3f0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2021,9 +2021,9 @@ dependencies = [
 
 [[package]]
 name = "synta-krb5"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5decaecc963475e54115b5bcff7dc2fce650342ed0fccfef9cec28e6f8a5a8ff"
+checksum = "7e00e793a9f1acd505ab77cde701078b42fa6681915777e78b3270f10d189b02"
 dependencies = [
  "synta",
  "synta-codegen",
@@ -2032,9 +2032,9 @@ dependencies = [
 
 [[package]]
 name = "synta-mtc"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cac1bfe1675b58f3e6d0a3ec98df0c76afea712c4ae67e7cf2408f96bef4863"
+checksum = "9e5bef154d65776e7d7d27d306771744215e9a2cce86d0438d13d503feed67dd"
 dependencies = [
  "smallvec",
  "subtle",
@@ -2046,9 +2046,9 @@ dependencies = [
 
 [[package]]
 name = "synta-x509-verification"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb7667d5e6bc195666b6411e3e27d8a5ff0dcfd8d865e431ea3018b031eba08"
+checksum = "444009ae732fd7225370983cdf86679a0fd794a62824577ead40abbcf1296599"
 dependencies = [
  "synta",
  "synta-certificate",

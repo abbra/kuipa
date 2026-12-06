@@ -18,10 +18,10 @@ clap = { version = "4.6.7", features = ["derive"] }
 native-ossl.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "blocking"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-native-ossl = "0.3.3"
+rustls-native-ossl = "0.4.0"
 serde.workspace = true
 serde_json.workspace = true
-synta-certificate = { version = "0.5.1", default-features = false, features = ["std", "derive"] }
+synta-certificate = { version = "0.5.2", default-features = false, features = ["std", "derive"] }
 tang-pqc.workspace = true
 
 [lints]
