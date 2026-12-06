@@ -15,11 +15,11 @@ native-ossl.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "blocking"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-native-ossl = "0.3.3"
+rustls-native-ossl = "0.4.0"
 serde.workspace = true
 serde_json.workspace = true
-synta = { version = "0.5.1", default-features = false, features = ["std"] }
-synta-certificate = { version = "0.5.1", default-features = false, features = ["std", "derive"] }
+synta = { version = "0.5.2", default-features = false, features = ["std"] }
+synta-certificate = { version = "0.5.2", default-features = false, features = ["std", "derive"] }
 tang-pqc.workspace = true
 # Voucher issuing and blinding (§9).
 ml-dsa-blind.workspace = true
@@ -54,9 +54,9 @@ futures-util = "0.3"
 tokio-rustls = { version = "0.26", default-features = false }
 rustls-pki-types = "1"
 # Test certificates (CA + PKINIT KDC chain), as in kurbu5-pkinit.
-synta = { version = "0.5.1", default-features = false, features = ["std"] }
-synta-certificate = "0.5.1"
-synta-krb5 = "0.5.1"
+synta = { version = "0.5.2", default-features = false, features = ["std"] }
+synta-certificate = "0.5.2"
+synta-krb5 = "0.5.2"
 kuipad = { path = "../kuipad" }
 tang-pqc-clevis.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "macros"] }

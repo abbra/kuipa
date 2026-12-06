@@ -15,7 +15,7 @@ native-ossl.workspace = true
 [dev-dependencies]
 # Only used to cross-check our mu computation against OpenSSL's own
 # `ML-DSA-MU` digest, whose parameters native-ossl does not expose yet.
-native-ossl-sys = "0.3.2"
+native-ossl-sys = "0.4.0"
 
 # Benchmark fixtures: deterministic synthesis lives in kuipa-perf, which is a
 # dev-dependency so the shipped crate stays free of it.
