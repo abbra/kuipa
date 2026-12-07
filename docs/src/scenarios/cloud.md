@@ -62,9 +62,8 @@ Qx3l…                                       1798761600
 the voucher key to a production realm
 
 An autoscaling group needs each new instance to join the realm without an
-administrator. A **voucher** is a single-use, signed permission for one
-hostname to join, optionally into a host group. Two roles keep each other
-honest:
+administrator. A voucher authorizes one hostname, optionally in a host group.
+Two roles split issuance:
 
 * the **issuer** (for example the security team) holds a voucher key and a
   quota: how many vouchers it will ever sign;
@@ -98,26 +97,18 @@ kuipa enroll --realm EXAMPLE.TEST --voucher-file /run/web-17.voucher \
 
 What this buys you:
 
-* a compromised autoscaler can join at most the issuer's remaining quota of
-  hosts, and every voucher names one hostname and expires (`--days`);
-* a voucher creates its host once: it cannot be replayed, and it cannot
-  take over a host that already exists. The spent record lives on the host
-  entry, so `ipa host-del` frees the voucher to create that host again —
-  delete the entry only once the voucher naming it has expired, or an
-  autoscaler holding that voucher could create it a second time;
-* the issuer's records reveal nothing about your fleet's names.
+* the issuer can limit how many vouchers it signs, but cannot inspect their
+  blinded claims; realm redemption policy must limit the provisioner's authority;
+* the spent record outlives the host, so deleting the host does not make
+  the voucher usable again. A failed or uncertain redemption may require a
+  new voucher;
+* the issuer does not see the hostname or group at issuance, but this does
+  not provide unlinkability.
 
-**User-data is readable.** Anyone allowed to read the instance's metadata
-can read a voucher placed in user-data, and an unbound voucher works for
-whoever uses it first. Two ways to close that:
-
-* **bind the voucher to the instance**: the instance runs
-  `kuipa voucher-key --out /run/kuipa-ephemeral.jwk` first and reports the
-  printed binding to the provisioner, which passes it as `--binding`; the
-  voucher then works only with that instance's ephemeral key
-  (`kuipa enroll … --ephemeral-key /run/kuipa-ephemeral.jwk`);
-* or keep unbound vouchers short-lived (`--days 1`, or less) and delete them
-  from user-data after the join.
+**User-data is readable.** A bound voucher requires the instance's ephemeral
+private key. Keep that key on the instance and out of shared images and logs;
+authenticate the binding before using it. An unbound voucher is a bearer
+credential usable by whoever reaches the realm first.
 
 A **replacement instance with the same hostname** cannot join with a new
 voucher while the old host entry exists: delete the old entry first
