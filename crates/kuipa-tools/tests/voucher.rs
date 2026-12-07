@@ -213,7 +213,13 @@ fn bound_voucher_needs_its_ephemeral_key(realm: &Realm, ipa: &Ipa, issuer: &Issu
     let key_file = ipa.dir.join("web2-ephemeral.jwk");
     let binding = voucher::ephemeral(&key_file).unwrap();
     let web2 = issuer.issue(&claims("web2.voucher.test", binding), "web2");
-    assert!(ipa.enroll("web2.voucher.test", &web2, None).is_err());
+    let wrong_key_file = ipa.dir.join("web2-wrong-ephemeral.jwk");
+    voucher::ephemeral(&wrong_key_file).unwrap();
+    let wrong_key = std::fs::read(&wrong_key_file).unwrap();
+    assert!(
+        ipa.enroll("web2.voucher.test", &web2, Some(&wrong_key))
+            .is_err()
+    );
     assert!(!realm.has(&format!("host/web2.voucher.test@{REALM}")));
     let key = std::fs::read(&key_file).unwrap();
     ipa.enroll("web2.voucher.test", &web2, Some(&key)).unwrap();

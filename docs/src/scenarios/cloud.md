@@ -72,6 +72,14 @@ honest:
   asks the issuer to sign. Signing is *blind*: the issuer never sees which
   hostname or group a voucher is for, only that it spent one of its quota.
 
+Generate the ephemeral key on the instance and authenticate its printed
+binding to the provisioner before requesting its voucher:
+
+```sh
+# instance, before requesting a voucher
+kuipa voucher-key --out /run/kuipa-ephemeral.jwk
+```
+
 ```sh
 # issuer, once
 kuipa-voucher keygen --key voucher.key > voucher.pub.jwk   # give the JWK file to the IPA admins
@@ -79,13 +87,13 @@ kuipa-voucher quota --quota quota.json --limit 500
 
 # provisioner, per instance
 kuipa-voucher request --public voucher.pub.jwk --realm EXAMPLE.TEST \
-    --fqdn web-17.example.test --server ipa1.example.test --hostgroup webservers --days 1 --state web-17.state > req
+    --fqdn web-17.example.test --server ipa1.example.test --hostgroup webservers --days 1 --binding "$BINDING" --state web-17.state > req
 #   … the issuer runs:  kuipa-voucher sign --key voucher.key --quota quota.json < req > rsp
 kuipa-voucher finish --state web-17.state < rsp > web-17.voucher
 
 # the instance, from cloud-init
 kuipa enroll --realm EXAMPLE.TEST --voucher-file /run/web-17.voucher \
-             --hostname web-17.example.test
+             --hostname web-17.example.test --ephemeral-key /run/kuipa-ephemeral.jwk
 ```
 
 What this buys you:

@@ -2257,7 +2257,9 @@ it can already enrol hosts. If the home server is removed from the realm the
 voucher cannot be spent and is reissued. The price is that a voucher can be
 redeemed only while its home server is up and the redeemer can reach it. A bound voucher is useless to anyone without the host's ephemeral
 private key, which `kuipa voucher-key` makes on the host before the
-voucher is requested; an unbound voucher is a bearer credential until used.
+voucher is requested. The provisioner authenticates the binding from the
+destination host. An unbound voucher is a bearer credential until used and
+requires explicit `--bearer` and a realm profile authorizing bearer use.
 
 Tools: `kuipa-voucher` (§10.6) for the issuer and the provisioner;
 `kuipa voucher-key` and `kuipa enroll --voucher-file F [--ephemeral-key
@@ -2431,7 +2433,7 @@ is contacted. Exit 0, 75 (no server could unseal) or 1.
 | `keygen --key F [--alg ml-dsa-65]` | issuer | write the voucher key (PKCS#8 PEM, 0600); print its public JWK |
 | `quota --quota F --limit N` | issuer | set how many vouchers may be issued, keeping the count |
 | `sign --key F --quota F` | issuer | count, then sign the blinded request on standard input; print the response |
-| `request --public JWK --realm R --fqdn H [--hostgroup G] [--days N] [--binding B] --state F` | provisioner | blind a voucher valid for `N` days (default 7); keep the salt in `F` (0600); print the request |
+| `request --public JWK --realm R --fqdn H --server S [--hostgroup G] [--days N] (--binding B \| --bearer) --state F` | provisioner | blind a voucher valid for `N` days (default 7); keep the salt in `F` (0600); print the request |
 | `finish --state F` | provisioner | check and unblind the response on standard input; print the voucher |
 | `show` | anyone | print the claims of the voucher on standard input |
 
