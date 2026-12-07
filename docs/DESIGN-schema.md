@@ -271,7 +271,7 @@ attributeTypes: (
 attributeTypes: (
   2.16.840.1.113730.3.8.32.25
   NAME 'ipaKUVouchers'
-  DESC 'Realm voucher settings, JSON (max_lease)'
+  DESC 'Realm voucher settings, JSON (max_lease, keys: redemption profile per signing-key thumbprint; none means fail closed)'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE

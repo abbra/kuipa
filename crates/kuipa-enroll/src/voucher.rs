@@ -28,6 +28,8 @@
 //! ipa-ku-voucher1:<base64url(voucher)>
 //! ```
 
+use std::collections::HashMap;
+
 use native_ossl::util::SecretBuf;
 use tang_pqc::primitives;
 use tang_pqc::wire::{Reader, Writer};
@@ -50,10 +52,33 @@ const MESSAGE_MAGIC: [u8; 4] = *b"IPVM";
 /// The realm's voucher settings (`ipaKUVouchers` on
 /// `cn=vouchers,cn=kuipa,cn=etc`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VoucherSettings {
     /// The longest lease, in seconds; [`DEFAULT_MAX_LEASE`] when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lease: Option<u64>,
+    /// Explicit redemption policies, indexed by the signing key's thumbprint.
+    #[serde(default)]
+    pub keys: HashMap<String, RedemptionPolicy>,
+}
+
+/// Redemption authority of one voucher signing key.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "profile", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RedemptionPolicy {
+    /// Preserve bearer and unleased vouchers, subject to the realm lease cap.
+    Legacy {},
+    /// Bound, expiring hosts within a DNS subtree and permitted host groups.
+    Ci {
+        /// DNS subtree, including its apex.
+        dns_subtree: String,
+        /// Permitted nonempty host groups; an empty claim always means no group.
+        hostgroups: Vec<String>,
+        /// Maximum signed validity interval in seconds.
+        max_validity: u64,
+        /// Maximum positive host lease in seconds.
+        max_lease: u64,
+    },
 }
 
 impl VoucherSettings {
@@ -62,6 +87,64 @@ impl VoucherSettings {
     pub(crate) fn max_lease(&self) -> u64 {
         self.max_lease.unwrap_or(DEFAULT_MAX_LEASE)
     }
+
+    pub(crate) fn permits(&self, key: &Thumbprint, claims: &Claims) -> bool {
+        let Some(policy) = self.keys.get(&key.to_string()) else {
+            return false;
+        };
+        if claims.lease > self.max_lease() {
+            return false;
+        }
+        match policy {
+            RedemptionPolicy::Legacy {} => true,
+            RedemptionPolicy::Ci {
+                dns_subtree,
+                hostgroups,
+                max_validity,
+                max_lease,
+            } => {
+                if !valid_dns(dns_subtree)
+                    || !valid_dns(&claims.fqdn)
+                    || *max_validity == 0
+                    || *max_lease == 0
+                    || hostgroups.iter().any(String::is_empty)
+                    || !claims.is_bound()
+                    || claims.lease == 0
+                    || claims.lease > *max_lease
+                    || claims
+                        .not_after
+                        .checked_sub(claims.not_before)
+                        .is_none_or(|interval| interval > *max_validity)
+                    || (!claims.hostgroup.is_empty()
+                        && !hostgroups
+                            .iter()
+                            .any(|g| g.eq_ignore_ascii_case(&claims.hostgroup)))
+                {
+                    return false;
+                }
+                let host = claims.fqdn.to_ascii_lowercase();
+                let subtree = dns_subtree.to_ascii_lowercase();
+                host == subtree
+                    || host
+                        .strip_suffix(subtree.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }
+        }
+    }
+}
+
+fn valid_dns(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// The longest lease when the realm sets none: 7 days.
@@ -356,6 +439,75 @@ mod tests {
             &[&salt[..], &sig].concat(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn redemption_policy_bounds_claims_and_requires_an_explicit_key() {
+        let key = Thumbprint::from_bytes([1; 32]);
+        let mut settings = VoucherSettings::default();
+        let mut c = claims(vec![1; 32]);
+        c.lease = 50;
+        assert!(!settings.permits(&key, &c));
+        settings.keys.insert(
+            key.to_string(),
+            RedemptionPolicy::Ci {
+                dns_subtree: "example.test".into(),
+                hostgroups: vec!["webservers".into()],
+                max_validity: 100,
+                max_lease: 50,
+            },
+        );
+        assert!(settings.permits(&key, &c));
+        c.fqdn = "EXAMPLE.TEST".into();
+        c.hostgroup.clear();
+        assert!(settings.permits(&key, &c));
+        c.fqdn = "notexample.test".into();
+        assert!(!settings.permits(&key, &c));
+        c.fqdn = "web.example.test".into();
+        c.hostgroup = "admins".into();
+        assert!(!settings.permits(&key, &c));
+        c.hostgroup.clear();
+        c.binding.clear();
+        assert!(!settings.permits(&key, &c));
+        c.binding = vec![1; 32];
+        c.lease = 0;
+        assert!(!settings.permits(&key, &c));
+        c.lease = 51;
+        assert!(!settings.permits(&key, &c));
+        c.lease = 50;
+        c.not_after += 1;
+        assert!(!settings.permits(&key, &c));
+        c.not_after = c.not_before - 1;
+        assert!(!settings.permits(&key, &c));
+        c.not_after = c.not_before + 100;
+        settings.max_lease = Some(49);
+        assert!(!settings.permits(&key, &c));
+        settings.max_lease = None;
+        if let Some(RedemptionPolicy::Ci { dns_subtree, .. }) =
+            settings.keys.get_mut(&key.to_string())
+        {
+            *dns_subtree = ".example.test".into();
+        }
+        assert!(!settings.permits(&key, &c));
+        settings
+            .keys
+            .insert(key.to_string(), RedemptionPolicy::Legacy {});
+        c.lease = 0;
+        c.binding.clear();
+        assert!(settings.permits(&key, &c));
+        assert!(!settings.permits(&Thumbprint::from_bytes([2; 32]), &c));
+        assert!(
+            serde_json::from_str::<VoucherSettings>(
+                r#"{"keys":{"key":{"profile":"ci","dns_subtree":"example.test"}}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<VoucherSettings>(
+                r#"{"keys":{"key":{"profile":"legacy","max_leas":1}}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

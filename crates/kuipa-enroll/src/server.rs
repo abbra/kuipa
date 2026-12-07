@@ -1659,7 +1659,7 @@ impl EnrollServer {
         let ephemeral = crate::voucher::binding(ephemeral_key)?;
         let now = tang_pqc::now();
         let claims = voucher.verify(key, &self.info.realm, fqdn, &ephemeral, now)?;
-        let lease = voucher_lease(claims, now, directory)?;
+        let lease = voucher_lease(key.thumbprint(), claims, now, directory)?;
         let (home, me) = (&claims.server, &self.info.server);
         let host = fqdn.to_ascii_lowercase();
         let local = home.eq_ignore_ascii_case(me);
@@ -1735,6 +1735,7 @@ impl EnrollServer {
         if !claims.server.eq_ignore_ascii_case(me) {
             return Err(Refusal::because("the voucher belongs to another server"));
         }
+        voucher_lease(key.thumbprint(), claims, now, directory)?;
         let host = request.fqdn.to_ascii_lowercase();
         let redeemer = sender.to_ascii_lowercase();
         match request.op {
@@ -4080,25 +4081,22 @@ fn directory_refusal(e: DirectoryError) -> Refusal {
 ///
 /// # Errors
 ///
-/// A refusal for a lease over the realm's longest.
+/// A refusal for missing policy, unauthorized claims, or an excessive lease.
 fn voucher_lease(
+    key: &Thumbprint,
     claims: &crate::voucher::Claims,
     now: u64,
     directory: &dyn Directory,
 ) -> Result<Option<u64>, Refusal> {
-    if claims.lease == 0 {
-        return Ok(None);
-    }
-    let max = directory
+    let settings = directory
         .voucher_settings()?
-        .unwrap_or_default()
-        .max_lease();
-    if claims.lease > max {
-        return Err(Refusal::because(format!(
-            "the lease is longer than the realm's {max} seconds"
-        )));
+        .ok_or_else(|| Refusal::because("voucher policy is unavailable"))?;
+    if !settings.permits(key, claims) {
+        return Err(Refusal::because(
+            "voucher claims are not authorized by key policy",
+        ));
     }
-    Ok(Some(now.saturating_add(claims.lease)))
+    Ok((claims.lease != 0).then(|| now.saturating_add(claims.lease)))
 }
 #[cfg(test)]
 mod tests {

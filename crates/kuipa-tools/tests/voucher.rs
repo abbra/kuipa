@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use kuipa_enroll::enrollment::{EnrollmentString, Secret};
 use kuipa_enroll::realm::{Deployment, RealmInfo, VerifiedRealm};
 use kuipa_enroll::spend::{SpendError, SpendOp, SpendRequest, VoucherSpender};
-use kuipa_enroll::voucher::{Claims, Voucher};
+use kuipa_enroll::voucher::{Claims, RedemptionPolicy, Voucher, VoucherSettings};
 use kuipa_enroll::{Directory as _, EnrollServer};
 use kuipa_tools::flows::{self, Auth};
 use kuipa_tools::paths::Paths;
@@ -115,7 +115,16 @@ impl Ipa {
         };
         let vouchers = vec![VerifyingKey::from_jwk_json(public.as_bytes()).unwrap()];
         let (anchor, server) = server::enroll_server(info, false, vouchers, 1);
+        let thumbprint = VerifyingKey::from_jwk_json(public.as_bytes())
+            .unwrap()
+            .thumbprint()
+            .to_string();
         let directory = Arc::new(KdcDirectory::new(realm.clone(), &[name], &[]));
+        let mut settings = VoucherSettings::default();
+        settings
+            .keys
+            .insert(thumbprint, RedemptionPolicy::Legacy {});
+        *directory.voucher_policy.lock().unwrap() = Some(settings);
         let url = server::spawn(Arc::new(App::new(server.clone(), directory.clone())));
         kuipa_tools::net::set_thread_endpoint(name, &url);
         let string = EnrollmentString::new(
@@ -411,6 +420,165 @@ fn voucher_is_spent_on_its_home_server(realm: &Arc<Realm>) {
     assert_eq!(records(&home).len(), 2);
 }
 
+#[allow(clippy::too_many_lines)]
+fn restricted_key_policy(realm: &Arc<Realm>) {
+    const OTHER: &str = "ipa2.voucher.test";
+    let dir = realm.dir.join("restricted-policy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let issuer = Issuer::new(&dir);
+    voucher::set_quota(&issuer.quota, 20).unwrap();
+    let home = Ipa::start_named(realm, &issuer.public, SERVER);
+    let other = Ipa::start_named(realm, &issuer.public, OTHER);
+    other.server.set_voucher_spender(Arc::new(HomeSpender {
+        home: home.server.clone(),
+        directory: home.directory.clone(),
+        me: OTHER.into(),
+        up: AtomicBool::new(true),
+        ops: std::sync::Mutex::new(Vec::new()),
+    }));
+    let key_id = VerifyingKey::from_jwk_json(issuer.public.as_bytes())
+        .unwrap()
+        .thumbprint()
+        .to_string();
+    let mut settings = VoucherSettings {
+        max_lease: Some(1800),
+        ..VoucherSettings::default()
+    };
+    settings.keys.insert(
+        key_id,
+        RedemptionPolicy::Ci {
+            dns_subtree: "voucher.test".into(),
+            hostgroups: vec!["webservers".into()],
+            max_validity: 4000,
+            max_lease: 1200,
+        },
+    );
+    *home.directory.voucher_policy.lock().unwrap() = Some(settings.clone());
+    *other.directory.voucher_policy.lock().unwrap() = Some(settings);
+    let key_file = dir.join("ephemeral.jwk");
+    let binding = voucher::ephemeral(&key_file).unwrap();
+    let key = std::fs::read(&key_file).unwrap();
+    let base = Claims {
+        lease: 600,
+        ..claims("ci.voucher.test", binding)
+    };
+    let cases = [
+        (
+            "zero",
+            Claims {
+                fqdn: "zero.voucher.test".into(),
+                lease: 0,
+                ..base.clone()
+            },
+        ),
+        (
+            "unbound",
+            Claims {
+                fqdn: "unbound.voucher.test".into(),
+                binding: Vec::new(),
+                ..base.clone()
+            },
+        ),
+        (
+            "suffix",
+            Claims {
+                fqdn: "bad-voucher.test".into(),
+                ..base.clone()
+            },
+        ),
+        (
+            "group",
+            Claims {
+                fqdn: "group.voucher.test".into(),
+                hostgroup: "admins".into(),
+                ..base.clone()
+            },
+        ),
+        (
+            "validity",
+            Claims {
+                fqdn: "validity.voucher.test".into(),
+                not_after: base.not_before + 4001,
+                ..base.clone()
+            },
+        ),
+        (
+            "lease",
+            Claims {
+                fqdn: "lease.voucher.test".into(),
+                lease: 1201,
+                ..base.clone()
+            },
+        ),
+    ];
+    for (name, c) in cases {
+        let v = issuer.issue(&c, name);
+        assert!(home.enroll(&c.fqdn, &v, Some(&key)).is_err(), "{name}");
+        assert!(other.enroll(&c.fqdn, &v, Some(&key)).is_err(), "{name}");
+        let direct = SpendRequest {
+            op: SpendOp::Spend,
+            sender: OTHER.into(),
+            receiver: SERVER.into(),
+            fqdn: c.fqdn.clone(),
+            voucher: v.encode().as_ref().to_vec(),
+            token: Vec::new(),
+        };
+        assert!(
+            home.server
+                .spend_for_peer(&direct, OTHER, &*home.directory)
+                .is_err(),
+            "{name}"
+        );
+        assert!(!realm.has(&format!("host/{}@{REALM}", c.fqdn)), "{name}");
+        assert!(home.directory.spent.lock().unwrap().is_empty(), "{name}");
+        assert!(
+            home.directory.hostgroups.lock().unwrap().is_empty(),
+            "{name}"
+        );
+    }
+    let missing = Claims {
+        fqdn: "ci-missing.voucher.test".into(),
+        ..base.clone()
+    };
+    let missing_voucher = issuer.issue(&missing, "missing");
+    let saved = home.directory.voucher_policy.lock().unwrap().take();
+    assert!(
+        home.enroll(&missing.fqdn, &missing_voucher, Some(&key))
+            .is_err()
+    );
+    assert!(home.directory.spent.lock().unwrap().is_empty());
+    assert!(!realm.has(&format!("host/{}@{REALM}", missing.fqdn)));
+    *home.directory.voucher_policy.lock().unwrap() = saved;
+    let local = Claims {
+        fqdn: "ci-local.voucher.test".into(),
+        ..base.clone()
+    };
+    home.enroll(&local.fqdn, &issuer.issue(&local, "local"), Some(&key))
+        .unwrap();
+    let peer = Claims {
+        fqdn: "ci-peer.voucher.test".into(),
+        ..base.clone()
+    };
+    other
+        .enroll(&peer.fqdn, &issuer.issue(&peer, "peer"), Some(&key))
+        .unwrap();
+    assert_eq!(home.directory.spent.lock().unwrap().len(), 2);
+
+    // The home independently refuses a peer whose local policy permits the claim.
+    *home.directory.voucher_policy.lock().unwrap() = None;
+    let denied = Claims {
+        fqdn: "ci-denied.voucher.test".into(),
+        ..base
+    };
+    assert!(
+        other
+            .enroll(&denied.fqdn, &issuer.issue(&denied, "denied"), Some(&key))
+            .is_err()
+    );
+    assert!(!realm.has(&format!("host/{}@{REALM}", denied.fqdn)));
+    assert_eq!(home.directory.spent.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn vouchers_against_a_real_kdc() {
     let Some(realm) = Realm::start(REALM, "voucher") else {
@@ -426,4 +594,5 @@ fn vouchers_against_a_real_kdc() {
     leased_voucher_creates_a_host_that_ends(&realm, &ipa, &issuer);
     voucher_is_spent_on_its_home_server(&realm);
     quota_is_used_up(&issuer);
+    restricted_key_policy(&realm);
 }

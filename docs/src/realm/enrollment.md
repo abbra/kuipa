@@ -105,6 +105,36 @@ kuipad add-voucher-key --file voucher.pub.jwk
 systemctl restart kuipad
 ```
 
+The realm administrator must also set `ipaKUVouchers` on
+`cn=vouchers,cn=kuipa,cn=etc,<basedn>`, using the voucher public key's
+thumbprint as the key in this JSON:
+
+```json
+{
+  "max_lease": 604800,
+  "keys": {
+    "<thumbprint>": {
+      "profile": "ci",
+      "dns_subtree": "runners.example.test",
+      "hostgroups": ["ci-runners"],
+      "max_validity": 86400,
+      "max_lease": 14400
+    }
+  }
+}
+```
+
+The CI profile requires a bound voucher and a positive host lease, no longer
+than either lease cap. Times are seconds. The permitted DNS subtree includes
+its apex and label-boundary descendants; names are case-insensitive, without a
+trailing dot. A voucher with no host group is allowed; an empty `hostgroups`
+list permits only that case. Missing or invalid settings fail closed.
+
+For an existing key that must retain bearer or unleased vouchers during
+migration, explicitly use `{"profile":"legacy"}` for that thumbprint. Replace
+it with a restricted policy after migrating its users; use a different key for
+each trust level.
+
 The provisioner then requests a voucher per host, blinded so the issuer
 never sees which, and the host enrolls with it. A voucher creates one host,
 once, in the host group it names, and refuses a hostname that already

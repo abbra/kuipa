@@ -403,6 +403,15 @@ fn start_ipa_servers(
     let public =
         kuipa_tools::voucher::keygen(&realm.dir.join("voucher-issuer.pem"), SignatureAlg::MlDsa65)
             .unwrap();
+    let mut policy = kuipa_enroll::voucher::VoucherSettings::default();
+    policy.keys.insert(
+        VerifyingKey::from_jwk_json(public.as_bytes())
+            .unwrap()
+            .thumbprint()
+            .to_string(),
+        kuipa_enroll::voucher::RedemptionPolicy::Legacy {},
+    );
+    *directory.voucher_policy.lock().unwrap() = Some(policy);
     std::fs::write(realm.dir.join("voucher-issuer.jwk"), public).unwrap();
     let mut own_anchors = Vec::new();
     let mut ipa = Vec::new();
