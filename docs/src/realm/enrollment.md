@@ -143,7 +143,33 @@ exists. The full workflow, including binding vouchers to the instance, is
 in [Cloud virtual machines](../scenarios/cloud.md#join-instances-from-an-autoscaler-with-vouchers).
 
 To stop accepting a voucher key, delete its `voucher-<thp>.jwk` file from
-`/var/lib/ipa/ku` and restart `kuipad`.
+`/var/lib/ipa/ku` and restart `kuipad` on **every** accepting server. Verify
+that a lagging or offline replica cannot accept the withdrawn key before
+declaring revocation complete. This does not revoke already enrolled hosts.
+
+Use separate issuer keys for differently trusted provisioners. The issuer
+sees only the blinded request and cannot enforce its hostname, host group or
+lease. Authenticate a host's ephemeral-key binding to the provisioner; keep
+the private key on that host and out of shared images and logs.
+
+Keep one authoritative quota state per signing key and protect it from
+rollback and copies. After restoring stale quota or spent-record state, stop
+issuance and redemption until authoritative state is recovered; otherwise
+withdraw affected keys everywhere and reissue under fresh keys. Never clear a
+spent record to retry an uncertain join. Review hosts already enrolled under a
+compromised key.
+Stop all old issuers before upgrading: older versions lock the quota file,
+whereas the current issuer locks `QUOTA.lock`. Never delete or replace that
+lock file while issuers can run. The quota filesystem must support locking and
+durable `fsync`; do not sign from copied or stale quota state.
+
+Deploy enforcement on every home and redeeming server before relying on new
+restrictions: an older server can still accept a voucher under its old rules.
+Inventory unspent vouchers, bearer deployments and intentionally unleased
+hosts before changing policy. Record signing key identities and refusal
+categories without logging vouchers, blinded requests, private keys or
+keytabs. Reconcile reservations that did not lead to an enrollment; a
+compromised realm member can burn a voucher even when it is bound.
 
 ## Staged hosts and bundles
 
