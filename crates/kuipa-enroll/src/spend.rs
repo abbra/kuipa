@@ -32,8 +32,8 @@ pub const MAX_SPEND_BYTES: usize = 16 * 1024;
 pub enum SpendOp {
     /// Record the salt as spent for this redeemer and host.
     Spend = 1,
-    /// Remove the record the redeemer wrote, because the host it made does
-    /// not exist.
+    /// Remove the record the redeemer wrote.  The home server always
+    /// refuses it; the code stays so that the wire format is unchanged.
     Release,
 }
 
@@ -151,10 +151,11 @@ impl std::error::Error for SpendError {
     }
 }
 
-/// Asks a voucher's home server to spend or release its salt.
+/// Asks a voucher's home server to spend its salt, or to release it, which
+/// the home server always refuses.
 pub trait VoucherSpender: Send + Sync + std::fmt::Debug {
     /// Record `voucher`'s salt as spent for a join of `fqdn` on this server.
-    /// Asking again for the same host succeeds.
+    /// A salt that already has a record is refused, whoever asks.
     ///
     /// # Errors
     ///
@@ -163,11 +164,12 @@ pub trait VoucherSpender: Send + Sync + std::fmt::Debug {
     /// when `home` could not be reached or did not answer.
     fn spend(&self, home: &str, fqdn: &str, voucher: &[u8]) -> std::result::Result<(), SpendError>;
 
-    /// Remove the record this server wrote for `voucher` and `fqdn`.
+    /// Ask `home` to remove the record this server wrote for `voucher` and
+    /// `fqdn`.
     ///
     /// # Errors
     ///
-    /// As [`spend`](Self::spend).
+    /// Always refused by the home server; otherwise as [`spend`](Self::spend).
     fn release(
         &self,
         home: &str,

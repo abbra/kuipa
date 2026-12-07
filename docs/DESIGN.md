@@ -2228,10 +2228,9 @@ server that took the join), adds the host entry (refusing an existing FQDN),
 adds it to the host group, and creates the keys. The record is its own
 entry, so deleting the host does not free the salt; older hosts carry the salt
 in `ipaKUVoucherSpent` on the host entry, which is still searched and does not
-outlive the host. A failed join releases the record only when the host is
-certainly absent: a host add whose outcome is unknown, or a host the rollback
-could not delete, keeps it. A voucher therefore creates one host once
-(`contrib/tamarin/peer-voucher-spent.spthy`).
+outlive the host. Once a record is written it remains until expiry, even if a
+join fails or its outcome is unknown. A failed attempt may therefore require a
+new voucher; retrying never releases the original reservation.
 
 *The home server.* 389-ds is multi-master: the uniqueness plugin does not
 check replicated updates, and a second add of the same DN on another replica
@@ -2246,14 +2245,11 @@ both servers, the host and the voucher); the home server re-verifies the voucher
 which only the redeemer can check), adds the record, and answers. The redeemer
 adds the host only after that. A salt that is already recorded is refused,
 whoever asks: the home server cannot tell a repeat after a lost answer from a
-host that was made and since deleted, and answering ok to the first would let
-the second make the host again. A failed join that left no host asks the home
-server to release the record, which it does only for the redeemer that wrote
-it and while no host made with the salt is visible to it. A redeemer that gets
-no answer from the home server (`503` after 20 s) also asks for a release,
-best effort, since no host exists; if that fails too the record stays and the
-voucher is spent, and is issued again. A directory failure at the home server
-is a `503`, not a refusal, so the client may retry. The redeemer contacts only
+host that was made and since deleted. The home server refuses release requests,
+including delayed requests from older servers, so they cannot free a later
+reservation. A redeemer that gets no answer fails closed; the voucher may need
+to be issued again.
+A directory failure at the home server is a `503`. The redeemer contacts only
 a server that is a member of the realm, whatever the voucher names. A member
 server that is compromised can spend a voucher it holds, bound or not, without
 the host's key (the binding is the redeemer's check), and so make it unusable;
@@ -2573,7 +2569,7 @@ delegation, which the next exchange round issues and vouches for.
 | POST | `/ipa/ku/seal/{kid}` | `IPJQ` (operation data: a JSON seal operation) → `IPJS` (payload `IPVR`) (§7.6) |
 | POST | `/ipa/ku/rec/{kid}` | `IPEQ` → `TQRS`, or `IPVA` when the request names a device (§7.6.5) |
 | POST | `/ipa/ku/peer/sync` | `IPPS` (repair message: CBOR) → repair answer (CBOR); `409` asks for the left-out delegation and epoch tail; servers only (§4.2) |
-| POST | `/ipa/ku/peer/spend` | `IPVS` → empty `200`; `403` refuses, `503` asks to retry; servers only: spends or releases a voucher's salt on its home server (§9) |
+| POST | `/ipa/ku/peer/spend` | `IPVS` → empty `200`; `403` refuses, `503` asks to retry; servers only: spends a voucher's salt on its home server; a release (op 2) is always refused (§9) |
 | GET | `/ipa/ku/anchor-log?from=n` | → epoch-log entries and the anchors' current vouch heads (§4.8, §4.9) |
 | GET | `/ipa/ku/claim-log/{anchor}?from=i` | → one anchor's claim-log page (§4.9.5) |
 | GET | `/ipa/ku/tlog/{id}/head`, `…/leaves?from=i`, `…/proof?index=i&size=n`, `…/consistency?from=m&size=n` | → the server's transparency log: `IPLS`, and JSON pages of leaves and proofs (DESIGN-tlog.md §5) |
@@ -2766,7 +2762,7 @@ IPSR  old_key(JWK) succession(IPAR) signature                                   
 IPAE  realm seq(u64) prev(48) n(u64)[anchor(32)] m(u64)[signed-succession]  anchor epoch entry (signed bytes; `head` is `SHA-384` of them under a domain-separation context, in every profile; `prev` is the previous entry's head, `0…0` for the first)
 IEPS  entry(IPAE) signature n(u64) [key(JWK) signature]                    signed anchor epoch entry
 IPAS  version 1: n(u64) [tag(1) value]                                           exchange state (1 key, 2 claim, 3 vouch, 4 succession)
-IPVS  version 1: op(1 spend, 2 release) sender receiver fqdn voucher token       voucher spend request
+IPVS  version 1: op(1 spend, 2 release: refused) sender receiver fqdn voucher token       voucher spend request
 IPVM  realm fqdn server hostgroup not_before(u64) not_after(u64) lease(u64) binding             voucher message (no version; binding: empty, 32 or 48 bytes)
 IPVO  key(32) realm fqdn server hostgroup not_before(u64) not_after(u64) lease(u64) binding
       salt(32) signature                                                         voucher

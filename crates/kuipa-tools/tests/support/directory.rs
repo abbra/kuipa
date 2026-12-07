@@ -238,22 +238,6 @@ impl Directory for KdcDirectory {
         }
     }
 
-    fn release_voucher(
-        &self,
-        salt: &[u8; 32],
-        fqdn: &str,
-        redeemer: &str,
-    ) -> Result<(), DirectoryError> {
-        let mut spent = self.spent.lock().unwrap();
-        match spent.get(salt) {
-            Some((f, r)) if f == fqdn && r == redeemer => {
-                spent.remove(salt);
-                Ok(())
-            }
-            _ => Err(VoucherRefused("the spent record is not this join's").into()),
-        }
-    }
-
     fn join_with_voucher(
         &self,
         fqdn: &str,

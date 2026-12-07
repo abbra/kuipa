@@ -639,13 +639,11 @@ pub trait Directory {
     /// Record `salt` as spent by `redeemer` for a join of `fqdn`, until the
     /// voucher's `not_after` — beyond the host's own life (§9).  This server
     /// is the voucher's home: the add of the record is the single-use gate,
-    /// and no other server writes it.  Asked again for the same `fqdn` and
-    /// `redeemer`, it succeeds.
+    /// and no other server writes it. Any existing record is refused.
     ///
     /// # Errors
     ///
-    /// A refusal for a salt spent for another host or redeemer; by default
-    /// vouchers are not supported.
+    /// A refusal for any previously spent salt; by default vouchers are not supported.
     fn spend_voucher(
         &self,
         salt: &[u8; 32],
@@ -657,27 +655,9 @@ pub trait Directory {
         Err("vouchers are not supported by this directory".into())
     }
 
-    /// Remove the record `redeemer` wrote for `salt` and `fqdn`, because the
-    /// host it made does not exist.
-    ///
-    /// # Errors
-    ///
-    /// Any failure, or a record that is another host's or redeemer's.
-    fn release_voucher(
-        &self,
-        salt: &[u8; 32],
-        fqdn: &str,
-        redeemer: &str,
-    ) -> Result<(), DirectoryError> {
-        let _ = (salt, fqdn, redeemer);
-        Err("vouchers are not supported by this directory".into())
-    }
-
     /// Create host `fqdn` for a voucher whose salt is already spent (§9):
     /// refuse an existing host, add the host to `hostgroup` (if not empty)
-    /// and create keys.  Does not touch the spent record; on failure it says
-    /// whether the host certainly does not exist, which is when the record
-    /// may be released.
+    /// and create keys. Does not touch the spent record.
     ///
     /// # Errors
     ///
@@ -850,9 +830,7 @@ pub trait Ledger: Send + Sync + fmt::Debug {
 #[derive(Debug)]
 pub struct Refusal(DirectoryError);
 
-/// Why a voucher join failed, and whether the host certainly does not exist.
-/// Only then may the voucher's spent record be released: a host add that may
-/// have committed, or a host that could not be removed, keeps the salt spent.
+/// Why a voucher join failed and whether the host certainly does not exist.
 #[derive(Debug)]
 pub struct VoucherJoinError {
     /// What failed.
@@ -1637,10 +1615,7 @@ impl EnrollServer {
         Ok(request.respond(ss.as_ref(), &t, kerberos.as_ref(), payload.as_ref())?)
     }
 
-    /// A voucher join (§9): verify the voucher, have its home server record
-    /// the salt as spent, then add the host.  When the join fails with the
-    /// host certainly absent the record is released again, so a retry can
-    /// work; otherwise it stays.
+    /// Verify and authorize the voucher before spending its salt and adding the host.
     fn voucher_join(
         &self,
         token: &[u8],
@@ -1667,33 +1642,14 @@ impl EnrollServer {
             directory
                 .spend_voucher(voucher.salt(), &host, me, claims.not_after)
                 .map_err(directory_refusal)?;
-        } else if let Err(e) = self.spender()?.spend(home, &host, token) {
-            // The home server may have recorded the salt before the answer was
-            // lost; no host exists, so ask it to release the record, as far as
-            // it can be reached.  A salt that stays recorded is spent, not
-            // reusable: the voucher is then issued again.
-            if matches!(e, SpendError::Unavailable(_)) {
-                let _ = self.spender()?.release(home, &host, token);
-            }
-            return Err(Refusal::because(e));
+        } else {
+            self.spender()?
+                .spend(home, &host, token)
+                .map_err(Refusal::because)?;
         }
         directory
             .join_with_voucher(fqdn, &claims.hostgroup, voucher.salt(), enctypes, lease)
-            .map_err(|e| {
-                if e.host_absent {
-                    let released: Result<(), DirectoryError> = if local {
-                        directory.release_voucher(voucher.salt(), &host, me)
-                    } else {
-                        self.spender()
-                            .map_err(|r| r.to_string().into())
-                            .and_then(|s| s.release(home, &host, token).map_err(Into::into))
-                    };
-                    if let Err(r) = released {
-                        eprintln!("kuipad: voucher {host}: releasing the spent record: {r}");
-                    }
-                }
-                Refusal(e.error)
-            })
+            .map_err(|e| Refusal(e.error))
     }
 
     fn spender(&self) -> Result<&Arc<dyn VoucherSpender>, Refusal> {
@@ -1702,9 +1658,8 @@ impl EnrollServer {
         })
     }
 
-    /// Spend or release a salt for another server, the voucher's home is
-    /// this one (§9).  `sender` is the server the request's token
-    /// authenticated; the caller checked that it is a member of the realm.
+    /// Spend a salt for another server; releases are refused.
+    /// `sender` is authenticated as a member of the realm.
     ///
     /// # Errors
     ///
@@ -1723,6 +1678,9 @@ impl EnrollServer {
         {
             return Err(Refusal::because("a voucher spend for another server"));
         }
+        if matches!(request.op, crate::spend::SpendOp::Release) {
+            return Err(Refusal::because("voucher releases are disabled"));
+        }
         let voucher = Voucher::parse(&request.voucher)?;
         let key = self
             .keys
@@ -1738,14 +1696,9 @@ impl EnrollServer {
         voucher_lease(key.thumbprint(), claims, now, directory)?;
         let host = request.fqdn.to_ascii_lowercase();
         let redeemer = sender.to_ascii_lowercase();
-        match request.op {
-            crate::spend::SpendOp::Spend => directory
-                .spend_voucher(voucher.salt(), &host, &redeemer, claims.not_after)
-                .map_err(directory_refusal),
-            crate::spend::SpendOp::Release => directory
-                .release_voucher(voucher.salt(), &host, &redeemer)
-                .map_err(directory_refusal),
-        }
+        directory
+            .spend_voucher(voucher.salt(), &host, &redeemer, claims.not_after)
+            .map_err(directory_refusal)
     }
 
     /// Stage a host (§8.3): keys from the directory, packed into a bundle
