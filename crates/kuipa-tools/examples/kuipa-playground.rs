@@ -1288,14 +1288,14 @@ pq_promote() {{
 # pq_voucher NAME [--bound] [--hostgroup G] [--lease-hours N] [kuipa enroll
 # options]: enroll a new host NAME with a voucher in host group G
 # (webservers): blind it, have the issuer ($KUIPA_PLAYGROUND/voucher,
-# quota 100) sign it, unblind it, enroll.  With --bound, the voucher works
-# only with the host's ephemeral key; with --lease-hours, the host lives
-# that long.
+# quota 100) sign it, unblind it, enroll.  Without --bound the voucher is a
+# bearer one (--bearer); with --bound, it works only with the host's
+# ephemeral key; with --lease-hours, the host lives that long.
 pq_voucher() {{
     local name="$1"; shift
     pq_host "$name"
     local v="$KUIPA_PLAYGROUND/voucher" eph="$KUIPA_ROOT/voucher-ephemeral.jwk"
-    local bind=() key=() lease=() group=webservers
+    local bind=(--bearer) key=() lease=() group=webservers
     while :; do
         case "${{1-}}" in
             --bound)
