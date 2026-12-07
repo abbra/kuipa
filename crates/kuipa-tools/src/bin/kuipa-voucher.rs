@@ -13,7 +13,7 @@
 //!
 //! Provisioner (knows what each voucher allows):
 //! kuipa-voucher request --public JWK --realm R --fqdn H --server S [--hostgroup G]
-//!                        [--days N] [--binding B] --state F
+//!                        [--days N] (--binding B | --bearer) --state F
 //!                                   blind a voucher; print the request
 //! kuipa-voucher finish --state F   unblind the response on standard input;
 //!                                   print the voucher
@@ -21,10 +21,9 @@
 //!                                   standard input
 //! ```
 //!
-//! `--binding` is what `kuipa voucher-key` printed on the host: the voucher
-//! then works only with that host's ephemeral key.  Without it the voucher
-//! is a bearer credential until used.  Vouchers are valid for `--days`
-//! (default 7) from now.
+//! Authenticate the binding printed by `kuipa voucher-key` on the host.
+//! `--bearer` is only for explicitly authorized bearer profiles. Vouchers
+//! are valid for `--days` (default 7), counted from 300 s before issue.
 //!
 //! Exit status: 0 success, 1 error, 2 usage.
 
@@ -40,9 +39,9 @@ use tang_pqc::{SignatureAlg, b64};
 #[derive(Parser)]
 #[command(
     about = "Issue enrollment vouchers with blind signatures.",
-    after_help = "--binding is what `kuipa voucher-key` printed on the host: the \
-voucher then works only with that host's ephemeral key.  Without it the voucher \
-is a bearer credential until used.  Exit status: 0 success, 1 error, 2 usage."
+    after_help = "Authenticate the binding printed by `kuipa voucher-key` on the host. \
+Use --bearer only for an explicitly authorized bearer profile. \
+Exit status: 0 success, 1 error, 2 usage."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -107,8 +106,17 @@ enum Command {
         lease_hours: Option<u64>,
         /// Binding from `kuipa voucher-key`, base64.  Base64url may
         /// start with `-`, so hyphen-leading values are allowed.
-        #[arg(long, value_name = "BASE64", allow_hyphen_values = true)]
+        #[arg(
+            long,
+            value_name = "BASE64",
+            allow_hyphen_values = true,
+            required_unless_present = "bearer",
+            conflicts_with = "bearer"
+        )]
         binding: Option<String>,
+        /// Issue an unbound bearer voucher for an authorized profile.
+        #[arg(long)]
+        bearer: bool,
         /// State file `finish` needs: the unblinding is kept there, not
         /// on the issuer.
         #[arg(long, value_name = "FILE")]
@@ -159,6 +167,7 @@ fn run(command: Command) -> Result<(), Error> {
             days,
             lease_hours,
             binding,
+            bearer: _,
             state,
         } => {
             let lease = match lease_hours {
@@ -173,17 +182,14 @@ fn run(command: Command) -> Result<(), Error> {
                 None => Vec::new(),
             };
             let now = tang_pqc::now();
-            let validity = days
-                .checked_mul(86400)
-                .and_then(|s| now.checked_add(s))
-                .ok_or("--days is too large")?;
+            let (not_before, not_after) = validity(now, days).ok_or("--days is too large")?;
             let claims = Claims {
                 realm,
                 fqdn: fqdn.to_ascii_lowercase(),
                 server: server.to_ascii_lowercase(),
                 hostgroup: hostgroup.unwrap_or_default(),
-                not_before: now.saturating_sub(300),
-                not_after: validity,
+                not_before,
+                not_after,
                 lease,
                 binding,
             };
@@ -216,7 +222,55 @@ fn run(command: Command) -> Result<(), Error> {
     Ok(())
 }
 
+/// A voucher's signed interval: `days` long, starting 300 s before `now` to
+/// allow clock skew, so `--days 1` fits a realm cap of 86400 s.
+fn validity(now: u64, days: u64) -> Option<(u64, u64)> {
+    let not_before = now.saturating_sub(300);
+    Some((
+        not_before,
+        not_before.checked_add(days.checked_mul(86400)?)?,
+    ))
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     kuipa_tools::cli::finish("kuipa-voucher", run(cli.command))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_make_an_interval_of_exactly_that_length() {
+        let (nb, na) = validity(1_000_000, 1).unwrap();
+        assert_eq!(na - nb, 86400);
+        assert!(nb <= 1_000_000 && 1_000_000 < na);
+        assert_eq!(validity(10, 0), Some((0, 0)));
+        assert!(validity(0, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn request_requires_binding_or_explicit_bearer() {
+        let args = [
+            "kuipa-voucher",
+            "request",
+            "--public",
+            "p",
+            "--realm",
+            "R",
+            "--fqdn",
+            "h",
+            "--server",
+            "s",
+            "--state",
+            "state",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--binding", "abc"])).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--bearer"])).is_ok());
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--binding", "abc", "--bearer"])).is_err()
+        );
+    }
 }

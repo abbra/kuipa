@@ -13,13 +13,14 @@ kuipa-voucher - issue enrollment vouchers with blind signatures
 *kuipa-voucher* issues single-use enrollment vouchers for *kuipa*(1).
 The provisioner blinds a voucher request for one host; the issuer signs
 the blinded request with a post-quantum (ML-DSA) blind-signature key:
-it sees the voucher's claims, not the secret the host will prove.  The
+it sees neither the voucher's claims nor the secret the host will prove. The
 host enrolls with the finished voucher using the *--voucher-file* flag
 of *kuipa*(1).
 
-With *--binding* (printed by *kuipa voucher-key* on the host) the
-voucher works only with that host's ephemeral key.  Without it the
-voucher is a bearer credential until used.
+Generate the ephemeral private key on the destination host with *kuipa
+voucher-key* and authenticate its printed binding before requesting a voucher.
+The voucher works only with that key. *--bearer* permits an unbound voucher
+only when the realm's profile explicitly authorizes bearer issuance.
 
 The issuer's public JWK must be accepted on the servers first:
 *kuipad*(8) *add-voucher-key*.
@@ -75,7 +76,9 @@ Blind a voucher for one host; print the request for *sign*.
 	Only hosts of this IPA host group.
 
 *--days* _N_
-	Days the voucher is valid from now (default 7).
+	Days the voucher is valid (default 7), counted from 300 seconds before
+	it is issued to allow clock skew; the signed interval is exactly this
+	long, which is what a realm profile's *max_validity* limits.
 
 *--lease-hours* _N_
 	The host lives _N_ hours from its join: the KDC issues it no
@@ -85,7 +88,12 @@ Blind a voucher for one host; print the request for *sign*.
 
 *--binding* _BASE64_
 	Binding from *kuipa voucher-key*, base64; the voucher then
-	works only with that host's ephemeral key.
+	works only with that host's ephemeral key. Authenticate this value
+	before using it.
+
+*--bearer*
+	Request an unbound voucher, only for an explicitly authorized profile;
+	mutually exclusive with *--binding*.
 
 *--state* _FILE_
 	State file *finish* needs: the unblinding is kept there, not on
@@ -121,6 +129,7 @@ Issue one voucher for one host:
 
 	# on the host: the ephemeral key and its binding
 	kuipa voucher-key --out eph.key
+	# authenticate the binding received from this host
 	# provisioner: blind the request
 	kuipa-voucher request --public voucher.pub --realm EXAMPLE.TEST --fqdn web1.example.test --server ipa1.example.test --binding <BINDING> --state st.json > req
 	# issuer: sign it

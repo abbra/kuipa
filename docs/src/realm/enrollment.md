@@ -125,9 +125,10 @@ thumbprint as the key in this JSON:
 ```
 
 The CI profile requires a bound voucher and a positive host lease, no longer
-than either lease cap. Times are seconds. The permitted DNS subtree includes
-its apex and label-boundary descendants; names are case-insensitive, without a
-trailing dot. A voucher with no host group is allowed; an empty `hostgroups`
+than either lease cap. Times are seconds. `max_validity` limits the signed
+interval, which `kuipa-voucher request --days N` makes exactly `N * 86400`.
+The permitted DNS subtree includes its apex and label-boundary descendants;
+names are case-insensitive, without a trailing dot. A voucher with no host group is allowed; an empty `hostgroups`
 list permits only that case. Missing or invalid settings fail closed.
 
 For an existing key that must retain bearer or unleased vouchers during
