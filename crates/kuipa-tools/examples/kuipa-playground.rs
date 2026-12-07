@@ -670,6 +670,7 @@ fn listen(rt: &tokio::runtime::Runtime) -> Result<Listening, Error> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn start_servers(
     realm: &Arc<Realm>,
     directory: &Arc<KdcDirectory>,
@@ -684,6 +685,13 @@ fn start_servers(
     } = listen(rt)?;
 
     let (voucher_key, witness) = (start_issuer(dir)?, start_witness(dir)?);
+    // The playground's issuer is trusted with bearer and leased vouchers: a legacy profile.
+    let mut policy = kuipa_enroll::voucher::VoucherSettings::default();
+    policy.keys.insert(
+        voucher_key.thumbprint().to_string(),
+        kuipa_enroll::voucher::RedemptionPolicy::Legacy {},
+    );
+    *directory.voucher_policy.lock().unwrap() = Some(policy);
 
     // Each server has its own anchor and exchanges it with the other.
     let mut anchors = Vec::new();
