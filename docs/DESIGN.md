@@ -2197,8 +2197,8 @@ chooses it (`kuipa-voucher request --server`); the issuer still sees only
 The provisioner blinds `m` with `ml-dsa-blind` (`μ = SHAKE256(tr ‖ 0 ‖
 |ctx| ‖ ctx ‖ salt ‖ m)` with a fresh secret salt) and sends the issuer
 the 64-byte `μ`; the issuer signs it with stock OpenSSL ML-DSA in
-external-μ mode, never seeing realm, host or group, and counts it against
-its quota before signing — one-more unforgeability makes that count exact.
+external-μ mode, never seeing realm, host or group. Before signing, it reserves
+and durably stores a quota slot; a failed or lost response may consume a slot.
 The provisioner checks the answer against `μ` and keeps `(salt, σ)`: an
 ordinary ML-DSA signature that any FIPS 204 verifier checks.
 
@@ -2436,7 +2436,13 @@ is contacted. Exit 0, 75 (no server could unseal) or 1.
 | `show` | anyone | print the claims of the voucher on standard input |
 
 Requests and responses are base64url text (87 and about 4.4 KB), so any
-channel will do.
+channel will do. Use one authoritative quota state per purpose-specific
+signing key, restrict signing access independently of private-key export,
+and exclude copies and backups from active signing. Stop old issuer processes
+before upgrading, and do not replace the quota or its `.lock` while signing.
+The filesystem must support durable file and directory sync and locking. If
+quota state is uncertain after recovery, disable signing until authoritative
+state is recovered or withdraw the key and reissue under a fresh key.
 
 ### 10.7 `tang-pqc` and the Clevis pin `kuipa`
 
