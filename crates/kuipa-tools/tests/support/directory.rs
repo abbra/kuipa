@@ -34,6 +34,7 @@ pub(crate) struct KdcDirectory {
     pub servers: Vec<String>,
     /// Spent voucher salts.
     pub spent: Mutex<HashMap<[u8; 32], (String, String)>>,
+    pub voucher_policy: Mutex<Option<kuipa_enroll::voucher::VoucherSettings>>,
     /// Salts that made a host on this directory (the marker on the host entry).
     pub made: Mutex<HashSet<[u8; 32]>>,
     /// When each leased host's lease ends (`DESIGN-ci.md` §1), by FQDN.
@@ -105,6 +106,7 @@ impl KdcDirectory {
             staged: Mutex::new(HashSet::new()),
             servers: servers.iter().map(|s| (*s).to_owned()).collect(),
             spent: Mutex::new(HashMap::new()),
+            voucher_policy: Mutex::new(None),
             made: Mutex::new(HashSet::new()),
             leases: Mutex::new(HashMap::new()),
             hostgroups: Mutex::new(HashMap::new()),
@@ -194,6 +196,12 @@ impl KdcDirectory {
 }
 
 impl Directory for KdcDirectory {
+    fn voucher_settings(
+        &self,
+    ) -> Result<Option<kuipa_enroll::voucher::VoucherSettings>, DirectoryError> {
+        Ok(self.voucher_policy.lock().unwrap().clone())
+    }
+
     fn join_with_otp(
         &self,
         fqdn: &str,

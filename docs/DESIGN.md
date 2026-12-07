@@ -2209,6 +2209,14 @@ member rather than JWK Set entries because Tang takes every signature key
 in the set for an advertisement signer. A key per epoch is retired by
 deleting its file.
 
+The realm's `ipaKUVouchers` settings associate each accepted key thumbprint
+with an explicit redemption profile. A CI profile limits the DNS subtree,
+host groups, voucher validity and host lease, and requires a host-key binding
+and a positive lease. A legacy profile retains bearer and unleased vouchers.
+Missing or invalid settings fail closed. Configure all home and redeeming
+servers before relying on the restrictions; see
+[`realm/enrollment.md`](src/realm/enrollment.md#vouchers).
+
 The server opens the join request as for an OTP join, then verifies the
 voucher with the public key only: the key is one it accepts, the realm and
 FQDN are the request's, now is within `not_before`…`not_after`, and a
