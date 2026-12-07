@@ -29,6 +29,13 @@
 // (the home server refuses every repeat), and an unanswered spend that leaves
 // the salt spent. The model omits the intermediate state between reservation
 // and host creation, so it does not model delayed messages or directory failures.
+//
+// Run 2026-12-07, Tamarin 1.12.0, Maude 3.5.1, proofs.sh -t 400 (8 GiB), one lemma
+// per process.
+// Verified: join_then_delete, purge_after_join, host_remains_reachable
+// (reachability); rollback_by_redeemer; host_created_once; salt_single_use;
+// purge_only_after_expiry. No lemma is marked [reuse].
+// Open: none.
 theory peer_voucher_spent
 begin
 
