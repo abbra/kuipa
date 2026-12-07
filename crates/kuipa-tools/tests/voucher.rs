@@ -394,20 +394,22 @@ fn voucher_is_spent_on_its_home_server(realm: &Arc<Realm>) {
     other.enroll("web6.voucher.test", &web6, None).unwrap();
     assert_eq!(records(&home).len(), 2);
 
-    // A join that fails with no host made releases the record on the home
-    // server: web1 exists already.
+    // A failed join keeps the reservation: a delayed release must not make
+    // a later successful enrollment spendable again.
     let web1 = issuer.issue(&claims("web1.voucher.test", Vec::new()), "web1");
     let before = spender.ops.lock().unwrap().len();
     assert!(other.enroll("web1.voucher.test", &web1, None).is_err());
     assert_eq!(
         spender.ops.lock().unwrap()[before..],
-        [
-            (SpendOp::Spend, "web1.voucher.test".to_owned()),
-            (SpendOp::Release, "web1.voucher.test".to_owned())
-        ],
-        "spent, then released: nothing was made"
+        [(SpendOp::Spend, "web1.voucher.test".to_owned())]
     );
-    assert_eq!(records(&home).len(), 2, "the record was released");
+    assert_eq!(records(&home).len(), 3, "the failed join remains spent");
+    assert!(
+        spender
+            .release(SERVER, "web1.voucher.test", web1.encode().as_ref())
+            .is_err()
+    );
+    assert!(other.enroll("web1.voucher.test", &web1, None).is_err());
 
     // A voucher for a server that is not the one asked is not spent for it.
     let elsewhere = Claims {
@@ -417,7 +419,7 @@ fn voucher_is_spent_on_its_home_server(realm: &Arc<Realm>) {
     let web7 = issuer.issue(&elsewhere, "web7");
     assert!(other.enroll("web7.voucher.test", &web7, None).is_err());
     assert!(!realm.has(&format!("host/web7.voucher.test@{REALM}")));
-    assert_eq!(records(&home).len(), 2);
+    assert_eq!(records(&home).len(), 3);
 }
 
 #[allow(clippy::too_many_lines)]

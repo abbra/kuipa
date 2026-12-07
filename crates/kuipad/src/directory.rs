@@ -1545,35 +1545,12 @@ impl Directory for LdapDirectory {
         );
         match added {
             Ok(()) => Ok(()),
-            // Spent for any join, this one included: a repeat is refused, because
-            // it cannot tell a lost answer from a host that was made and since
-            // deleted.  The redeemer asks for a release when it gives up.
+            // A repeat is refused even if the previous join failed.
             Err(e) if e.code() == Some(ALREADY_EXISTS) => {
                 Err(VoucherRefused("spent voucher").into())
             }
             Err(e) => Err(e.into()),
         }
-    }
-
-    fn release_voucher(
-        &self,
-        salt: &[u8; 32],
-        fqdn: &str,
-        redeemer: &str,
-    ) -> Result<(), DirectoryError> {
-        let mut conn = self.service_conn()?;
-        let spent = native_ossl::util::hex_encode(salt);
-        // Only the server and host that wrote the record may remove it.  The
-        // redeemer asks only when its own host add failed with no host made; a
-        // host marker here, if replicated, is a second check.
-        if self.spent_record(&mut conn, &spent)? != Some((fqdn.to_owned(), redeemer.to_owned())) {
-            return Err(VoucherRefused("the spent record is not this join's").into());
-        }
-        if !self.hosts_with_salt(&mut conn, &spent)?.is_empty() {
-            return Err(VoucherRefused("a host made with this voucher exists").into());
-        }
-        conn.delete_s(&self.spent_dn(&spent))?;
-        Ok(())
     }
 
     fn join_with_voucher(
@@ -1795,29 +1772,6 @@ impl LdapDirectory {
         let base = format!("cn=computers,cn=accounts,{}", self.cfg.basedn);
         let filter = format!("({VOUCHER_SPENT_ATTR}={})", filter_escape(spent));
         Ok(conn.search(&base, Scope::OneLevel, &filter, &["fqdn"])?)
-    }
-
-    /// The host and redeemer the spent record for `spent` was written for.
-    fn spent_record(
-        &self,
-        conn: &mut LdapConnection,
-        spent: &str,
-    ) -> Result<Option<(String, String)>, DirectoryError> {
-        let entries = conn.search_if_exists(
-            &self.spent_dn(spent),
-            Scope::Base,
-            "(objectClass=*)",
-            &[SPENT_HOST_ATTR, SPENT_REDEEMER_ATTR],
-        )?;
-        if entries.is_empty() {
-            return Ok(None);
-        }
-        Ok(entries.first().and_then(|e| {
-            Some((
-                e.first(SPENT_HOST_ATTR)?.to_owned(),
-                e.first(SPENT_REDEEMER_ATTR)?.to_owned(),
-            ))
-        }))
     }
 
     fn spent_dn(&self, spent: &str) -> String {
