@@ -36,7 +36,6 @@ impl Tracing {
 
 /// Report a failure of `prog` on standard error and map it to the exit
 /// status: 75 when the caller should retry later, 1 otherwise.
-#[must_use]
 pub fn finish(prog: &str, result: Result<(), Error>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
