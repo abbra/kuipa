@@ -35,7 +35,15 @@ Write a new voucher key and print its public JWK, for *kuipad*(8)'s
 ## quota --quota _FILE_ --limit _N_
 
 Set how many vouchers may be issued in all.  *sign* counts against the
-quota file.
+quota file. Use one authoritative quota file per signing key and restrict
+access to both files and the signing operation. Never run old issuers or
+activate copies or backups of the quota alongside the authoritative state.
+Stop all issuers before upgrading: older versions lock the quota file itself.
+Do not delete or replace the quota file or its *.lock* file while in use.
+After loss or restoration of uncertain quota state, disable the key until
+the authoritative state is recovered, or withdraw it and use a fresh key.
+The filesystem must provide durable local file and directory sync and locking.
+A failed or lost response may consume a quota slot.
 
 ## sign --key _FILE_ --quota _FILE_
 
