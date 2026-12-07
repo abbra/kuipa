@@ -417,7 +417,12 @@ enum BackupAction {
 struct PinsInput {
     /// Trust these anchors and not this host's, for a host that is not
     /// enrolled (repeatable; from the realm card; needs --realm).
-    #[arg(long, value_name = "THUMBPRINT", requires = "realm")]
+    #[arg(
+        long,
+        value_name = "THUMBPRINT",
+        requires = "realm",
+        allow_hyphen_values = true
+    )]
     anchor: Vec<tang_pqc::Thumbprint>,
     /// The realm the statement must be for, with --anchor.
     #[arg(long, requires = "anchor")]
@@ -3457,5 +3462,37 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_may_start_with_a_hyphen() {
+        // Thumbprints are base64url, so about one in 64 starts with `-`.
+        let anchor = format!("-{}", "A".repeat(42));
+        let cli = Cli::try_parse_from([
+            "kuipa",
+            "backup",
+            "open",
+            "b.kuipa",
+            "--out",
+            "b.tar",
+            "--realm",
+            "EXAMPLE.TEST",
+            "--anchor",
+            &anchor,
+        ])
+        .unwrap();
+        let Command::Backup {
+            action: BackupAction::Open { pins, .. },
+        } = cli.command
+        else {
+            panic!("not backup open");
+        };
+        assert_eq!(pins.anchor.len(), 1);
+        assert_eq!(pins.anchor[0].to_string(), anchor);
     }
 }
