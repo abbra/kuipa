@@ -2096,9 +2096,9 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "kuipa-enroll",
  "native-ossl",
  "reqwest",
- "rustls",
  "rustls-native-ossl",
  "serde",
  "serde_json",

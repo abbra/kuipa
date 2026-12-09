@@ -20,7 +20,8 @@
 //! Configuration (the pin's JSON argument): `url` (the Tang URL, required),
 //! `thp` (the signing key to trust, required: `tang-pqc adv URL` lists
 //! them), `adv` (an advertisement file instead of fetching one, for offline
-//! provisioning), `ca` (a PEM file to verify an `https` server against;
+//! provisioning), `ca` (a PEM file of the CA certificates to verify an
+//! `https` server against, Merkle Tree CAs included;
 //! without it any certificate is accepted, since the advertisement is
 //! verified and the exchange needs no transport security, as in Tang).
 //! Other members, such as the `binding` that `clevis luks regen` passes back,
@@ -28,14 +29,9 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use native_ossl::util::SecretBuf;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
-use rustls_native_ossl::cert_verifier::OsslServerCertVerifier;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tang_pqc::primitives::{TAG_LEN, open_with, seal_with};
@@ -84,81 +80,23 @@ impl Config {
     }
 }
 
-/// Accepts any server certificate, still checking handshake signatures.
-#[derive(Debug)]
-struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
-
-impl ServerCertVerifier for AnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
 fn client(ca: Option<&Path>) -> Result<reqwest::blocking::Client, Error> {
     let _ = rustls_native_ossl::default_provider().install_default();
-    let provider = Arc::new(rustls_native_ossl::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?
-        .dangerous();
-    let config = match ca {
-        Some(path) => {
-            let roots: Vec<CertificateDer<'static>> =
-                synta_certificate::pem_to_der(&std::fs::read(path)?)
-                    .into_iter()
-                    .map(CertificateDer::from)
-                    .collect();
+    // The same TLS configuration as kuipa's: ML-DSA certificates, and Merkle
+    // Tree CAs when `ca` names one; without `ca` any certificate is accepted.
+    let roots = ca
+        .map(|path| -> Result<_, Error> {
+            let roots = synta_certificate::pem_to_der(&std::fs::read(path)?);
             if roots.is_empty() {
                 return Err(format!("no certificates in {}", path.display()).into());
             }
-            builder.with_custom_certificate_verifier(Arc::new(
-                OsslServerCertVerifier::builder(&roots)?.build(),
-            ))
-        }
-        None => builder.with_custom_certificate_verifier(Arc::new(AnyCertificate(provider))),
-    };
+            Ok(roots)
+        })
+        .transpose()?;
     Ok(reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .tls_backend_preconfigured(config.with_no_client_auth())
+        .tls_backend_preconfigured(kuipa_enroll::tls::client_config(roots.as_deref())?)
         .build()?)
 }
 
