@@ -27,7 +27,7 @@ realm's ACME server (Akamu), and accepting Kerberos logins through gssproxy.
 | host | role | notes |
 |---|---|---|
 | `master1` | IPA server | kuipad, Akamu and ipacta from abbra/pqc; as in `test_kuipa_enrollment.py` |
-| `client1` | the host under test | `tpm: true`; kuipa, gssproxy 0.9.3, nginx, certbot, python3-gssapi, tpm2-tools |
+| `client1` | the host under test | `tpm: true`; kuipa, gssproxy 0.9.3, nginx, akamu-client, python3-gssapi, tpm2-tools |
 | `client2` | a second enrolled host | `tpm: true`; the HTTPS and Kerberos client, and the "stolen disk" machine |
 
 Preset: a copy of `kuipa-ipa.yaml` with `master1`, `client1` and `client2`
@@ -49,7 +49,7 @@ anything else.
 
 Packages: kuipa from the commit under test (as `upgrade-kuipa.sh` does),
 **gssproxy 0.9.3** from abbra/pqc (the build exists; Fedora ships 0.9.2),
-and the clients' own `nginx`, `certbot`, `python3-gssapi`, `tpm2-tools`.
+and the clients' own `nginx`, `akamu-client`, `python3-gssapi`, `tpm2-tools`.
 
 ## Why the Kerberos check needs a helper
 
@@ -88,11 +88,12 @@ with `mod_auth_gssapi` removes the helper and changes nothing else.
    `euid = spnego`, `cred_store = keytab:MEMORY:http` and `keytab_loader =
    /usr/libexec/kuipa-unseal --memfd --sealed /etc/nginx/http.keytab.sealed`.
    The path of the sealed file is read from `kuipa status`, not assumed.
-5. Certificate from Akamu: generate the key and a CSR in `/run` (tmpfs). The
-   host gets EAB credentials with its keytab (`kinit -k`, then `curl
-   --negotiate https://master1.ipa.test/akamu/acme/eab`) and runs `certbot
-   certonly --standalone --csr … --eab-kid … --eab-hmac-key … --server
-   https://master1.ipa.test/akamu/acme/directory`. Akamu is under `/akamu`;
+5. Certificate from Akamu: `akamu-cli issue --cert-key /run/… --gssapi-keytab
+   /etc/krb5.keytab --server https://master1.ipa.test/akamu/acme/directory
+   --server-ca /etc/ipa/ca.crt`, with the key in `/run` (tmpfs). The host
+   authenticates with its keytab (SPNEGO) for EAB credentials. certbot is
+   not used: it cannot handle the ML-DSA CA of the test realm. Akamu is under
+   `/akamu`;
    `/acme` is Dogtag's own responder. The `http-01` challenge needs port 80
    on the client, so nginx is stopped, and the firewall allows http and
    https (`firewall-offline-cmd`: firewalld may start only at the next boot).
@@ -176,9 +177,9 @@ discarded at `down` anyway).
   so reload after reseal is covered by test 6. The key file is a link to
   `/run`; whether nginx's unit sandboxing lets it follow the link is
   checked by the test, not assumed.
-- **certbot.** `certonly --csr` does not support `renew`. The deploy hook
-  re-runs the issuance. A later test can use `certbot renew` with a
-  `--key-path` hook if Akamu's renewal flow needs it.
+- **Renewal.** The key is the one `akamu-cli issue --cert-key` was given;
+  the deploy hook re-runs the issuance. `akamu-cli renew` is the later
+  option if Akamu's renewal flow needs it.
 - **Time and memory.** Two reboots, two issuances and the client installs
   add to the realm install of `test_kuipa_server_enrollment`. The clients
   have 2.5 GB each with the TPM, so the four VMs need about 10 GB of the
