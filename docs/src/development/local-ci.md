@@ -187,7 +187,7 @@ replica and two clients with a software TPM each. FreeIPA and kuipa come from
 `abbra/pqc` and the CA is `ipacta` rather than Dogtag. When the RPMs are
 uploaded, the job downloads them and `contrib/ci/freeipa/upgrade-kuipa.sh`
 upgrades kuipa on every VM, which tests the package upgrade; then it runs
-`test_kuipa_realm.py` of `python3-ipatests`. That is one deployment for
+`test_kuipa_realm.py` of `python3-ipatests`, installed with an ML-DSA-65 CA and ML-DSA-65 service certificates. That is one deployment for
 every kuipa area (server enrollment, cert approval, seal administration,
 enrollment, Clevis, the TPM service): the classes of the other
 `test_kuipa_*.py` files are mixins of `TestKuipaRealm`, which runs them in
