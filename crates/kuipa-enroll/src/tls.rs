@@ -28,7 +28,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
 };
 use rustls_native_ossl::cert_verifier::{
-    CertChainVerifier, OsslChainVerifier, OsslServerCertVerifier,
+    CertChainVerifier, OsslChainVerifier, OsslServerCertVerifier, verify_ml_dsa_tls13_signature,
 };
 use synta::{Decoder, Encoding, RelativeOid, Tag};
 use synta_certificate::{
@@ -47,6 +47,14 @@ use synta_x509_verification::types::{DNSName, IPAddress};
 
 /// The log hash `id-pe-mtcCertificationAuthority-SHA256` names.
 const LOG_HASH: HashAlgorithm = HashAlgorithm::Sha256;
+
+/// The ML-DSA handshake signature schemes (draft-ietf-tls-mldsa): the
+/// provider's own verification algorithms have none, OpenSSL checks them.
+const ML_DSA: [SignatureScheme; 3] = [
+    SignatureScheme::ML_DSA_44,
+    SignatureScheme::ML_DSA_65,
+    SignatureScheme::ML_DSA_87,
+];
 
 /// The arc trust anchor IDs are relative to (draft-ietf-tls-trust-anchor-ids
 /// §3): the private enterprise numbers.
@@ -125,6 +133,10 @@ impl ServerCertVerifier for FirstContact {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
+        // The provider's algorithms have no ML-DSA: OpenSSL checks those.
+        if ML_DSA.contains(&dss.scheme) {
+            return verify_ml_dsa_tls13_signature(message, cert, dss);
+        }
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
@@ -134,7 +146,9 @@ impl ServerCertVerifier for FirstContact {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        let mut schemes = self.0.signature_verification_algorithms.supported_schemes();
+        schemes.extend(ML_DSA);
+        schemes
     }
 }
 
@@ -515,6 +529,10 @@ mod tests {
                 .supported_verify_schemes()
                 .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
         );
+        let schemes = first.supported_verify_schemes();
+        for scheme in super::ML_DSA {
+            assert!(schemes.contains(&scheme), "{scheme:?} not offered");
+        }
 
         client_config(None).unwrap();
         client_config(Some(&[demo_ca()])).unwrap();
