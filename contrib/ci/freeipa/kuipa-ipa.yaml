@@ -9,6 +9,10 @@
 # - copr: abbra/pqc is enabled first, so `ipa-distro` pulls FreeIPA (and kuipa,
 #   ahdapa and akamu) from it.
 # - ipacta is the CA instead of Dogtag: no JVM, so the servers need little RAM.
+# - the tests install the master with an ML-DSA-65 CA and ML-DSA-65 service
+#   certificates (`--ca-key-type`, `--ca-signing-algorithm`,
+#   `--key-type-size` in kuipa_common.PQC_INSTALL_ARGS), so every kuipa
+#   client of IPA's HTTPS endpoint must handle ML-DSA TLS certificates.
 # - the clients are what the tests ask for: test_kuipa_enrollment needs two.
 # - the clients are swtpm TPM 2.0 devices behind UEFI (`tpm: true`), for
 #   test_kuipa_tpm_service; the control node needs swtpm and edk2-ovmf, and
