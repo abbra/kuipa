@@ -104,6 +104,61 @@ pub struct RealmInfo {
     /// directly: what a trusting realm's hosts use to reach them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kdc_proxy: Option<KdcProxy>,
+    /// This realm's domain SID (`S-1-5-21-…`), when it has one: FreeIPA's
+    /// KDC validates the PAC of a trusted realm's tickets against the
+    /// SID on the trusted domain object, so a trusting realm needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    /// This realm's local POSIX ID ranges: what a trusting FreeIPA turns
+    /// into the ID range of the trusted domain.  Empty where unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<IdRange>,
+}
+
+/// A range of POSIX IDs: `size` IDs from `base` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdRange {
+    /// The first ID.
+    pub base: u32,
+    /// How many IDs.
+    pub size: u32,
+}
+
+/// At most this many ID ranges per realm.
+pub const MAX_ID_RANGES: usize = 16;
+
+impl IdRange {
+    /// The last ID of the range, if the range is valid: not empty, from
+    /// ID 1 on, and ending below the unset ID `u32::MAX`.
+    #[must_use]
+    pub fn last(&self) -> Option<u32> {
+        if self.base == 0 || self.size == 0 {
+            return None;
+        }
+        self.base
+            .checked_add(self.size - 1)
+            .filter(|&last| last < u32::MAX)
+    }
+}
+
+/// Check that `ranges` are at most [`MAX_ID_RANGES`] valid ranges
+/// ([`IdRange::last`]), none overlapping another.
+///
+/// # Errors
+///
+/// [`Error::Malformed`].
+pub fn check_ranges(ranges: &[IdRange]) -> Result<()> {
+    let mut spans = ranges
+        .iter()
+        .map(|r| r.last().map(|last| (r.base, last)))
+        .collect::<Option<Vec<_>>>()
+        .filter(|_| ranges.len() <= MAX_ID_RANGES)
+        .ok_or(Error::Malformed("ID ranges"))?;
+    spans.sort_unstable();
+    if spans.windows(2).any(|w| w[1].0 <= w[0].1) {
+        return Err(Error::Malformed("ID ranges"));
+    }
+    Ok(())
 }
 
 /// How a realm's KDCs are reached when they are not reachable directly:
@@ -234,6 +289,39 @@ pub struct TrustedRealm {
     /// own advertisement names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kdc_proxy: Option<KdcProxy>,
+    /// Its domain SID (`S-1-5-21-` and three sub-authorities), when it
+    /// has one: what FreeIPA's KDC checks the PAC of its tickets against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    /// Its local POSIX ID ranges (at most 16, none overlapping), which
+    /// FreeIPA turns into the ID range of the trusted domain.  Empty
+    /// where unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<IdRange>,
+}
+
+/// Whether `sid` is a domain SID: `S-1-5-21-` and exactly three decimal
+/// sub-authorities, each a canonical `u32`.  Nothing else may reach an
+/// LDAP value.
+#[must_use]
+pub fn is_domain_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
+        return false;
+    };
+    let parts: Vec<_> = rest.split('-').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| {
+            p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| n.to_string() == *p)
+        })
+}
+
+fn check_sid(sid: Option<&str>) -> Result<()> {
+    if sid.is_none_or(is_domain_sid) {
+        Ok(())
+    } else {
+        Err(Error::Malformed("domain SID"))
+    }
 }
 
 impl TrustedRealm {
@@ -256,6 +344,8 @@ impl TrustedRealm {
         serde_json::from_slice::<Self>(json)
             .ok()
             .filter(|t| t.kdc_proxy.as_ref().is_none_or(|p| p.validate().is_ok()))
+            .filter(|t| check_sid(t.sid.as_deref()).is_ok())
+            .filter(|t| check_ranges(&t.ranges).is_ok())
             .ok_or(Error::Malformed("trusted realm"))
     }
 
@@ -279,7 +369,8 @@ impl TrustedRealm {
         {
             return Err(Error::Malformed("trusted realm"));
         }
-        Ok(())
+        check_sid(self.sid.as_deref())?;
+        check_ranges(&self.ranges)
     }
 
     /// The heads a client should pin for this realm's anchors
@@ -329,6 +420,8 @@ impl RealmInfo {
             heads: Vec::new(),
             trusts: Vec::new(),
             kdc_proxy: None,
+            sid: None,
+            ranges: Vec::new(),
         }
     }
 
@@ -359,6 +452,8 @@ impl RealmInfo {
         if let Some(p) = &self.kdc_proxy {
             p.validate()?;
         }
+        check_sid(self.sid.as_deref())?;
+        check_ranges(&self.ranges)?;
         for (list, certs) in [
             ("CA certificate", &self.ca_certs),
             ("PKINIT anchor", &self.pkinit_anchors),
@@ -1087,6 +1182,8 @@ pub(crate) mod tests {
         .unwrap();
         let ca = include_bytes!("../tests/data/ipa-ca.der").to_vec();
         let info = RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             realm: "EXAMPLE.TEST".into(),
             domain: "example.test".into(),
             basedn: "dc=example,dc=test".into(),
@@ -1125,6 +1222,8 @@ pub(crate) mod tests {
 
     fn trusted(realm: &str, anchor: Thumbprint) -> TrustedRealm {
         TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
             realm: realm.into(),
             domain: realm.to_ascii_lowercase(),
             servers: vec![format!("ipa1.{}", realm.to_ascii_lowercase())],
@@ -1148,6 +1247,8 @@ pub(crate) mod tests {
             ca: ProxyCa::System,
         };
         let trusted = TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
             heads: vec![head],
             kdc_proxy: Some(proxy.clone()),
             ..trusted("B.TEST", anchor)
@@ -1174,6 +1275,8 @@ pub(crate) mod tests {
         }
 
         let mut info = RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             realm: "EXAMPLE.TEST".into(),
             domain: "example.test".into(),
             basedn: "dc=example,dc=test".into(),
@@ -1228,16 +1331,22 @@ pub(crate) mod tests {
             vec![trusted("B.TEST", own)],
             // Names that would inject into krb5.conf or escape a path.
             vec![TrustedRealm {
+                sid: None,
+                ranges: Vec::new(),
                 realm: "B.TEST\n[libdefaults]".into(),
                 ..trusted("B.TEST", *other.public().thumbprint())
             }],
             vec![TrustedRealm {
+                sid: None,
+                ranges: Vec::new(),
                 servers: vec!["../etc".into()],
                 ..trusted("B.TEST", *other.public().thumbprint())
             }],
         ];
         for trusts in refused {
             let info = RealmInfo {
+                sid: None,
+                ranges: Vec::new(),
                 trusts,
                 realm: "EXAMPLE.TEST".into(),
                 ..t.info.clone()
@@ -1572,6 +1681,8 @@ pub(crate) mod tests {
             ca,
         };
         let b = TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
             kdc_proxy: Some(proxy(ProxyCa::Realm, &["https://ipa1.b.test/KdcProxy"])),
             ..trusted("B.TEST", *other.public().thumbprint())
         };
@@ -1597,12 +1708,18 @@ pub(crate) mod tests {
             proxy(ProxyCa::Realm, &["https://b.test/KdcProxy\n[libdefaults]"]),
         ] {
             let own = RealmInfo {
+                sid: None,
+                ranges: Vec::new(),
                 kdc_proxy: Some(bad.clone()),
                 ..t.info.clone()
             };
             assert!(RealmInfo::from_value(&own.to_value()).is_err(), "{bad:?}");
             let theirs = RealmInfo {
+                sid: None,
+                ranges: Vec::new(),
                 trusts: vec![TrustedRealm {
+                    sid: None,
+                    ranges: Vec::new(),
                     kdc_proxy: Some(bad.clone()),
                     ..b.clone()
                 }],
@@ -1655,6 +1772,168 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn domain_sids_are_three_canonical_sub_authorities() {
+        for good in [
+            "S-1-5-21-1-2-3",
+            "S-1-5-21-0-0-0",
+            "S-1-5-21-4294967295-1234567890-3",
+        ] {
+            assert!(is_domain_sid(good), "{good}");
+        }
+        for bad in [
+            "",
+            "S-1-5-21-1-2",
+            "S-1-5-21-1-2-3-4",
+            "S-1-5-32-544",
+            "S-1-5-21-1-2-3 ",
+            "S-1-5-21-1-2-+3",
+            "S-1-5-21-1-2-03",
+            "S-1-5-21-1-2-4294967296",
+            "S-1-5-21-1--3",
+            "s-1-5-21-1-2-3",
+            "S-1-5-21-1-2-3,cn=x",
+        ] {
+            assert!(!is_domain_sid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn trusted_realm_sid_round_trip() {
+        let a = *test_realm("ipa1.example.test").anchor.public().thumbprint();
+        let mut t = TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
+            realm: "B.TEST".into(),
+            domain: "b.test".into(),
+            servers: vec!["ipa1.b.test".into()],
+            anchors: vec![a],
+            heads: Vec::new(),
+            kdc_proxy: None,
+        };
+        // Absent when none, and a value from before the SID still parses.
+        assert!(!t.to_json().contains("sid"));
+        assert_eq!(TrustedRealm::from_json(t.to_json().as_bytes()).unwrap(), t);
+        t.sid = Some("S-1-5-21-1-2-3".into());
+        assert!(t.to_json().contains(r#""sid":"S-1-5-21-1-2-3""#));
+        assert_eq!(TrustedRealm::from_json(t.to_json().as_bytes()).unwrap(), t);
+        t.validate_for("A.TEST", &[]).unwrap();
+        // Anything else is refused, on parse and when checked.
+        t.sid = Some("S-1-5-21-1-2-3\nobjectClass: x".into());
+        assert!(TrustedRealm::from_json(t.to_json().as_bytes()).is_err());
+        assert!(t.validate_for("A.TEST", &[]).is_err());
+    }
+
+    #[test]
+    fn realm_info_sid_is_validated() {
+        let mut info = test_realm("ipa1.example.test").info;
+        info.validate().unwrap();
+        info.sid = Some("S-1-5-21-1-2-3".into());
+        info.validate().unwrap();
+        assert_eq!(
+            RealmInfo::from_value(&info.to_value()).unwrap().sid,
+            info.sid
+        );
+        info.sid = Some("S-1-5-21-1-2".into());
+        assert!(info.validate().is_err());
+        assert!(RealmInfo::from_value(&info.to_value()).is_err());
+    }
+
+    fn range(base: u32, size: u32) -> IdRange {
+        IdRange { base, size }
+    }
+
+    #[test]
+    fn id_ranges_are_checked() {
+        for good in [
+            vec![],
+            vec![range(1, 1)],
+            vec![range(1000, 200_000), range(5, 10)],
+            vec![range(1, 5), range(6, 5)],
+            vec![range(u32::MAX - 1, 1)],
+            vec![range(1, u32::MAX - 1)],
+            (0..16).map(|i| range(1 + i * 10, 10)).collect(),
+        ] {
+            check_ranges(&good).unwrap_or_else(|_| panic!("{good:?}"));
+        }
+        for bad in [
+            vec![range(1, 0)],
+            vec![range(0, 5)],
+            vec![range(u32::MAX, 1)],
+            vec![range(u32::MAX - 1, 2)],
+            vec![range(1, u32::MAX)],
+            vec![range(u32::MAX - 5, u32::MAX)],
+            vec![range(10, 5), range(14, 5)],
+            vec![range(14, 5), range(10, 5)],
+            vec![range(10, 5), range(10, 5)],
+            vec![range(10, 100), range(50, 1)],
+            (0..17).map(|i| range(1 + i * 10, 10)).collect(),
+        ] {
+            assert!(check_ranges(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn id_ranges_round_trip() {
+        let a = *test_realm("ipa1.example.test").anchor.public().thumbprint();
+        let mut t = TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
+            realm: "B.TEST".into(),
+            domain: "b.test".into(),
+            servers: vec!["ipa1.b.test".into()],
+            anchors: vec![a],
+            heads: Vec::new(),
+            kdc_proxy: None,
+        };
+        // Absent when none, and a value from before the ranges parses.
+        assert!(!t.to_json().contains("ranges"));
+        assert_eq!(TrustedRealm::from_json(t.to_json().as_bytes()).unwrap(), t);
+        // The order given is kept.
+        t.ranges = vec![range(300_000, 10), range(1000, 200_000)];
+        assert!(
+            t.to_json()
+                .contains(r#""ranges":[{"base":300000,"size":10},{"base":1000,"size":200000}]"#)
+        );
+        assert_eq!(TrustedRealm::from_json(t.to_json().as_bytes()).unwrap(), t);
+        t.validate_for("A.TEST", &[]).unwrap();
+        t.ranges = vec![range(10, 5), range(12, 5)];
+        assert!(TrustedRealm::from_json(t.to_json().as_bytes()).is_err());
+        assert!(t.validate_for("A.TEST", &[]).is_err());
+    }
+
+    #[test]
+    fn realm_info_ranges_are_validated() {
+        let mut info = test_realm("ipa1.example.test").info;
+        info.ranges = vec![range(1000, 200_000)];
+        info.validate().unwrap();
+        assert_eq!(
+            RealmInfo::from_value(&info.to_value()).unwrap().ranges,
+            info.ranges
+        );
+        info.ranges = vec![range(1000, 0)];
+        assert!(info.validate().is_err());
+        assert!(RealmInfo::from_value(&info.to_value()).is_err());
+    }
+
+    #[test]
+    fn as_partner_carries_the_ranges() {
+        let mut t = test_realm("ipa1.example.test");
+        t.info.ranges = vec![range(1000, 200_000)];
+        let signing = SigningKey::generate(SignatureAlg::MlDsa65).unwrap();
+        let server = EnrollServer::new(ServerKeys::new(signing), t.info, t.delegation);
+        assert_eq!(server.as_partner().ranges, [range(1000, 200_000)]);
+    }
+
+    #[test]
+    fn as_partner_carries_the_sid() {
+        let mut t = test_realm("ipa1.example.test");
+        t.info.sid = Some("S-1-5-21-1-2-3".into());
+        let signing = SigningKey::generate(SignatureAlg::MlDsa65).unwrap();
+        let server = EnrollServer::new(ServerKeys::new(signing), t.info, t.delegation);
+        assert_eq!(server.as_partner().sid.as_deref(), Some("S-1-5-21-1-2-3"));
+    }
+
+    #[test]
     fn trusted_realm_heads_round_trip() {
         let a = *test_realm("ipa1.example.test").anchor.public().thumbprint();
         let head = HeadPin {
@@ -1663,6 +1942,8 @@ pub(crate) mod tests {
             root: crate::merkle::test_hash(7),
         };
         let t = TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
             realm: "B.TEST".into(),
             domain: "b.test".into(),
             servers: vec!["ipa1.b.test".into()],
@@ -1675,6 +1956,8 @@ pub(crate) mod tests {
         // does not (DESIGN-claim-logs.md §3).
         assert_eq!(t.pins(), vec![head]);
         let stranger = TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
             anchors: vec![Thumbprint::from_bytes([9; 32])],
             heads: vec![head],
             ..t.clone()
@@ -1684,6 +1967,8 @@ pub(crate) mod tests {
         // A partner without heads (an older one) parses to none, and
         // the JSON form of one without heads carries no member.
         let bare = TrustedRealm {
+            sid: None,
+            ranges: Vec::new(),
             heads: Vec::new(),
             ..t
         };

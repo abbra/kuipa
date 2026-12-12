@@ -68,6 +68,10 @@ pub struct Config {
     /// Rate limits (§5.1).
     #[serde(default)]
     pub rate_limit: crate::limit::Limits,
+    /// This realm's domain SID, advertised for realms that trust it; it
+    /// overrides the one read from the directory.
+    #[serde(default)]
+    pub sid: Option<String>,
     /// Trusted realms to advertise, with their anchors (§17).
     #[serde(default)]
     pub trusts: Vec<TrustConfig>,
@@ -132,6 +136,9 @@ pub struct TrustConfig {
     /// are reached directly (or through the proxies it advertises).
     #[serde(default)]
     pub kdc_proxy: Option<KdcProxyConfig>,
+    /// Its domain SID (`S-1-5-21-…`), when it has one.
+    #[serde(default)]
+    pub sid: Option<String>,
 }
 
 impl TrustConfig {
@@ -140,6 +147,8 @@ impl TrustConfig {
     /// (DESIGN-claim-logs.md §3).
     fn trusted_realm(&self) -> Result<TrustedRealm, Error> {
         Ok(TrustedRealm {
+            sid: self.sid.clone(),
+            ranges: Vec::new(),
             realm: self.realm.clone(),
             domain: self.domain.clone(),
             servers: self.servers.clone(),
@@ -281,6 +290,8 @@ impl Config {
             Ok(certs)
         };
         let info = RealmInfo {
+            sid: self.sid.clone(),
+            ranges: Vec::new(),
             realm: self.realm.clone(),
             domain: self.domain.clone(),
             basedn: self.basedn.clone(),

@@ -514,7 +514,9 @@ half life. The JWK Set carries two extension members:
          "ca_certs":["<b64url DER>"],
          "pkinit_anchors":["<b64url DER>"],
          "anchors":["<b64url thumbprint>", …],
-         "heads":[{"anchor":"<b64url thumbprint>","size":12,"root":"<b64url hash>"}, …]},
+         "heads":[{"anchor":"<b64url thumbprint>","size":12,"root":"<b64url hash>"}, …],
+         "sid":"S-1-5-21-…",
+         "ranges":[{"base":1000,"size":200000}]},
  "delegation": {"claim":"…","proofs":[…],"head_proofs":[…]}}
 ```
 
@@ -2607,8 +2609,8 @@ runs on tokio's blocking pool.
 | seals (§7.6) | accept the owner's token with `cb`; as the daemon: one entry `cn=<seal id>` under `cn=seals,cn=kuipa,cn=etc` (`objectClass: ipaKUSeal`, owner, name, policy JSON, one JSON value per device, state, `ipaKUSealUnlocks` per server, `ipaKUSealSessionKey` per epoch); each server's escrow public key as `ipaKUServerEscrowKey` on its `cn=masters` entry; searched one level by `ipaKUSealOwner`; limits from `ipaKUSealLimits` (JSON) on `cn=seal-limits,cn=kuipa,cn=etc`, defaults when absent; the owner's lock from `nsAccountLock` on their entry. Names are unique per owner as checked before the add; two servers creating the same name at once can both succeed |
 | registration (§7.5) | accept the token with `cb`, caller must be the principal; as the daemon: replace `ipaKUEscrowBinding`, or delete each retired value of `ipaKUEscrowFileBinding` (an absent one is no error) and add the new ones |
 | voucher join | as the daemon, after the voucher verified: search `ipaKUVoucherSpent` for the salt (hosts from before spent records); add the spent record `cn=<hex salt>,cn=vouchers,cn=kuipa,cn=etc` (`ipaKUVoucherSpentRecord`, `ipaKULease` = the voucher's `not_after`; refused if it exists, and removed again only if the join fails with the host certainly absent); add the host entry (as `host-add` lays it out) with the salt; add it as `member` of `cn=<group>,cn=hostgroups,cn=accounts`; `KEYTAB_GET` |
-| trust invitation | as the daemon: add `ipaKUTrustInvitation: <hex SHA-384 of the secret> <not after>` to `cn=trusts,cn=kuipa,cn=etc,<suffix>`; using it deletes that exact value, which only one server can do |
-| record a trust | as the daemon: add `krbtgt/<B>@<A>` and `krbtgt/<A>@<B>` under `cn=<A>,cn=kerberos,<suffix>` and give them keys from the trust secret with `KEYTAB_GET` and a password (as `ipa-getkeytab -P`); store the partner as JSON in `ipaKUTrustedRealm` |
+| trust invitation | as the daemon: add `ipaKUTrustInvitation: <hex SHA-384 of the direction-bound secret> <not after>` to `cn=trusts,cn=kuipa,cn=etc,<suffix>`; using it deletes that exact value, which only one server can do |
+| record a trust | as the daemon, in the layout FreeIPA and SSSD read (`ipa_trust_kdb.py`): the trusted domain object under `cn=ad,cn=trusts`, with direction and `ipaPartnerTrustType` for the local half, its corresponding cross-realm principals keyed from the trust secret with `KEYTAB_GET`, and the partner JSON in `ipaKUTrustedRealm`. A one-way trust has complementary inbound and outbound halves; a two-way trust has both |
 | servers | as the daemon: the `cn` of the entries under `cn=masters,cn=ipa,cn=etc` |
 | peer sync | accept the sync's token with the daemon's acceptor credential; return the initiator |
 
@@ -2901,8 +2903,32 @@ advertisement:
 
 ```json
 "trusts": [{"realm":"B.TEST", "domain":"b.test",
-            "servers":["ipa1.b.test"], "anchors":["<b64url thumbprint>"]}]
+            "servers":["ipa1.b.test"], "anchors":["<b64url thumbprint>"],
+            "sid":"S-1-5-21-1-2-3",
+            "ranges":[{"base":1000,"size":200000}]}]
 ```
+
+`sid` is B's domain SID, present when B has one (a FreeIPA deployment
+with SID support, the default, has `ipaNTSecurityIdentifier` on
+`cn=<domain>,cn=ad,cn=etc`). A's KDC validates the PAC of a ticket from
+B against the SID on the trusted domain object (§11.4), so A needs it
+and cannot read it from B anonymously; it travels in B's signed
+advertisement and in the trust exchange (§17.4). It must be `S-1-5-21-`
+and exactly three decimal 32-bit sub-authorities, or the advertisement
+or entry is refused, so nothing else reaches an LDAP value. The daemon
+reads its own from the directory (`kuipad.json` `sid` overrides it) and
+advertises none when there is none.
+
+`ranges` are B's local POSIX ID ranges (`size` IDs from `base`; in FreeIPA
+the `ipaDomainIDRange` entries of type `ipa-local` under
+`cn=ranges,cn=etc`), omitted when empty. FreeIPA turns them into the ID
+range of the trusted domain, so that B's users and groups get the IDs B
+gave them. A range must have `size` of at least 1, `base` of at least 1,
+and end below `2^32 - 1`; there are at most 16 and none overlaps another,
+or the advertisement or entry is refused. The daemon reads them from the
+directory and advertises none when it cannot. They are not written to a
+new place on recording: they are part of the partner's JSON in
+`ipaKUTrustedRealm`, which FreeIPA reads.
 
 The member is part of A's signed advertisement, so a host that verifies A
 learns which of B's anchors A vouches for, and for which realm. The daemon
@@ -2980,32 +3006,48 @@ machinery, B inviting and a server of A answering:
 sequenceDiagram
     participant A as Realm A server
     participant B as Realm B server
-    Note over B: kuipad trust-invitation<br/>ipa-ku-trust1:REALM-B:B anchor:one-time secret
+    Note over B: kuipad trust-invitation [--two-way]<br/>ipa-ku-trust1:REALM-B:B anchor:direction:one-time secret
     B-->>A: Invitation, out of band
-    Note over A: kuipad establish-trust --invitation-file F --server B<br/>(ct, ss) = Encaps(ek_trust)<br/>(dk_e, ek_e) = KeyGen()<br/>T = H("IPTT" ‖ alg ‖ kid ‖ B signer ‖ realm B ‖ realm A ‖ H(ct) ‖ H(ek_e))<br/>k = HKDF(ss, "req" ‖ T)
-    A->>B: POST /ipa/ku/trust/{kid}: IPTQ(alg, kid, realm B, realm A, ct, ek_e, GCM_k(secret, A's realm, A's delegation, A's server key, ML-DSA(A's server key, T, "ipa-ku-trust/v1 request")))
+    Note over A: kuipad establish-trust --invitation-file F --server B [--two-way]<br/>(ct, ss) = Encaps(ek_trust)<br/>(dk_e, ek_e) = KeyGen()<br/>T = H("IPTT" ‖ alg ‖ kid ‖ B signer ‖ realm B ‖ realm A ‖ direction ‖ H(ct) ‖ H(ek_e))<br/>k = HKDF(ss, "req" ‖ T)
+    A->>B: POST /ipa/ku/trust/{kid}: IPTQ(alg, kid, realm B, realm A, direction, ct, ek_e, GCM_k(secret, A's realm, A's delegation, A's server key, ML-DSA(A's server key, T, "ipa-ku-trust/v1 request")))
     Note over B: (ct_e, ss_e) = Encaps(ek_e)<br/>T' = H(T ‖ H(ct_e))<br/>k' = HKDF(ss ‖ ss_e, "rsp" ‖ T')<br/>trust secret = HKDF(ss ‖ ss_e, "trust-secret" ‖ T')
     B-->>A: IPTS(ct_e, GCM_k'(B's realm))
 ```
 
-* **Invitation.** It carries B's realm, an anchor of B and a 256-bit
-  one-time secret, and travels out of band like an enrollment string. B
-  stores a hash of the secret with an expiry (default 7 days). A's server
-  fetches B's advertisement from the given servers and verifies it with the
-  invitation's anchor.
+* **Invitation.** It carries B's realm, an anchor of B, the issuer's
+  direction and a 256-bit one-time secret, and travels out of band like an
+  enrollment string. The default is outbound from B, so B's users can
+  authenticate to A. Both administrators specify `--two-way` to allow both
+  directions; A rejects a mismatch before contacting B. B stores
+  SHA-384(`ipa-ku-trust/v1 invitation` ‖ direction byte ‖ secret) with an
+  expiry (default 7 days). A
+  fetches B's advertisement and verifies it with the invitation's anchor.
+  Earlier prototype invitations and requests lacked the direction field and
+  are not compatible; regenerate invitations when updating the daemons.
 * **Request.** It goes to one of B's trust keys (`ipa_use: "trust"`), in its
   own protocol domain `ipa-ku-trust/v1`, so nothing in it can be taken for a
   join. B uses up the invitation, then checks:
-  * A's description: safe names, another realm, servers, and anchors of
-    its own;
+  * A's description: safe names, another realm, servers, anchors of
+    its own, and, if it has them, a well-formed domain SID and valid,
+    disjoint ID ranges;
   * A's delegation, verified with the anchors A sends, names realm A;
   * the signing key sent is the one A's delegation delegates to, and it
     signed `T`.
   The request thus comes from a server of A, holding the invitation.
 * **Trust secret.** Both sides derive it from both encapsulations, so
-  neither chooses it alone. Each directory records the partner and creates
-  `krbtgt/<B>@<A>` and `krbtgt/<A>@<B>` with keys from its base64url text,
-  as `trust-add --trust_secret` would (§11.4). A directory that cannot
+  neither chooses it alone. Each directory records the partner as a FreeIPA
+  trusted domain object with the `krbtgt` principals for its direction
+  below it, keyed from the secret's base64url text. A records the inverse
+  of B's invitation direction. A change to an existing trust's direction is
+  refused; delete the trust first. The description B answers with is
+  sealed under the same keys and carries B's domain SID as A's request
+  carries A's (and likewise the ID ranges), so each side's trusted domain
+  object has the other's SID;
+  a refresh that learns a partner's SID later sets it on the existing
+  object, and one that learns its ranges updates the partner's JSON. The
+  description's encoding grew (the ranges follow the SID), so a server
+  of this version and an older one cannot establish a trust with each
+  other. A directory that cannot
   record trusts leaves it to the administrator: `establish-trust` then
   prints the secret and the `trusts` entry to configure. A answers only if
   B's description includes the invitation's anchor.

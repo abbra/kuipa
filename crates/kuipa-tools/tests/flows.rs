@@ -191,6 +191,8 @@ fn server_keys(anchor: &SigningKey, fqdn: &str) -> (ServerKeys, RealmInfo, Deleg
             retired: Vec::new(),
         },
         RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             realm: REALM.into(),
             domain: "example.test".into(),
             basedn: "dc=example,dc=test".into(),
@@ -1327,6 +1329,8 @@ fn advertisement_lists_details_landmarks_and_an_anchor_index() {
     let other = SigningKey::generate(SignatureAlg::MlDsa65).unwrap();
     let other_pin = *other.public().thumbprint();
     info.trusts = vec![kuipa_enroll::realm::TrustedRealm {
+        sid: None,
+        ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
         servers: vec!["ipa1.b.test".into()],
@@ -2002,6 +2006,8 @@ fn trust_heads_tail(state: TrustHeads) {
     // What A's kuipad refresh would publish: B as a partner, with the
     // heads B's advertisement carries for its anchors.
     let partner = kuipa_enroll::realm::TrustedRealm {
+        sid: None,
+        ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
         servers: vec!["trustB1.example.test".into()],
@@ -2155,6 +2161,8 @@ fn trusted_realms_pins_and_uses_the_partners_heads() {
         retired: Vec::new(),
     };
     let b_info = RealmInfo {
+        sid: None,
+        ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
         basedn: "dc=b,dc=test".into(),
@@ -3051,6 +3059,8 @@ fn enrolled(paths: &Paths, servers: &[&str]) {
 /// Realm info naming `server` and these anchors, one server only.
 fn info_named(server: &str, anchors: &[tang_pqc::Thumbprint]) -> RealmInfo {
     RealmInfo {
+        sid: None,
+        ranges: Vec::new(),
         realm: REALM.into(),
         domain: "example.test".into(),
         basedn: "dc=example,dc=test".into(),
@@ -3068,6 +3078,8 @@ fn info_named(server: &str, anchors: &[tang_pqc::Thumbprint]) -> RealmInfo {
 /// The realm info of two audited servers.
 fn audit_info_of(anchor: &SigningKey) -> RealmInfo {
     RealmInfo {
+        sid: None,
+        ranges: Vec::new(),
         servers: vec!["audit1.example.test".into(), "audit2.example.test".into()],
         ..info_for("audit1.example.test", anchor)
     }
@@ -3205,6 +3217,8 @@ fn forged_head_tail(state: ForgedHeads) {
     } = state;
     // A advertises B with a head B never signed.
     info.trusts = vec![kuipa_enroll::realm::TrustedRealm {
+        sid: None,
+        ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
         servers: vec!["forgeB1.example.test".into()],
@@ -3332,6 +3346,8 @@ fn a_forged_partner_head_is_not_pinned() {
     let b_head = b_vouch.head();
     b_delegation.add(b_vouch.proof(&b_claim, b.public()).unwrap());
     let b_info = RealmInfo {
+        sid: None,
+        ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
         basedn: "dc=b,dc=test".into(),

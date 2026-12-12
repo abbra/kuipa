@@ -122,6 +122,7 @@ pub async fn establish(
                     continue;
                 }
             };
+        directory.check_trust_direction(&adv.info().domain, invitation.direction().inverse())?;
         let (request, pending) = trust::request(
             &adv,
             invitation,
@@ -146,14 +147,17 @@ pub async fn establish(
         }
         let body = capped_body(response, MAX_RESPONSE_BYTES).await?;
         let established = pending.finish(&TrustResponse::from_bytes(&body)?)?;
-        let recorded =
-            match directory.record_trust(&established.partner, established.secret.as_ref()) {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!("cannot record the trust here ({e})");
-                    false
-                }
-            };
+        let recorded = match directory.record_trust(
+            &established.partner,
+            established.secret.as_ref(),
+            established.direction,
+        ) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("cannot record the trust here ({e})");
+                false
+            }
+        };
         return Ok((established, recorded));
     }
     Err(format!(
@@ -241,6 +245,14 @@ pub async fn refresh(
                         );
                     }
                     current = TrustedRealm {
+                        // Its domain SID; one it once advertised is kept
+                        // where this advertisement has none.
+                        sid: info.sid.clone().or_else(|| partner.sid.clone()),
+                        ranges: if info.ranges.is_empty() {
+                            partner.ranges.clone()
+                        } else {
+                            info.ranges.clone()
+                        },
                         realm: partner.realm.clone(),
                         domain: info.domain.clone(),
                         servers: info.servers.clone(),

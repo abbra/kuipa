@@ -18,12 +18,31 @@ kuipad trust-invitation --days 2
 kuipad establish-trust --invitation-file invite.txt --server ipa1.b.test
 ```
 
+`--invitation-file -` reads the invitation from standard input, so it need
+not touch a file or the command line.
+
 Hand the invitation over through a channel you trust, as you would an
 enrollment string. `establish-trust` verifies B's advertisement against the
 invitation's anchor, proves to B that it is a server of A, and both sides
 derive a shared trust secret that neither chose alone. Each realm then
-records the other, and the cross-realm `krbtgt` keys are created from that
-secret, as `ipa trust-add --trust_secret` would.
+records the other as FreeIPA records a trust (a trusted domain object under
+`cn=ad,cn=trusts`, with the cross-realm `krbtgt` principals below it, keyed
+from that secret), so that FreeIPA and SSSD see it as they would one made by
+`ipa trust-add --trust-secret`.
+
+A realm with a domain SID (FreeIPA with SID support, the default) includes
+it in the description it advertises and sends in the exchange, and each
+realm puts the other's on its trusted domain object: FreeIPA's KDC checks
+the PAC of the other realm's tickets against it. A realm without one
+advertises none. `kuipad.json` can set `"sid"` to override what kuipad
+reads from the directory.
+
+A realm also sends its local POSIX ID ranges (FreeIPA's `ipa-local` ID
+ranges), at most 16 that do not overlap; FreeIPA turns them into the ID
+range of the trusted domain. They are kept in the partner's record, not in
+a separate place, and refreshed with it. The description in the exchange
+grew with the SID and the ranges, so servers of an older version cannot
+establish a trust with newer ones: upgrade both realms' servers first.
 
 From then on, each realm's servers advertise the other's anchors, and
 refresh the partner's servers and anchors every ten exchange rounds.
@@ -33,9 +52,12 @@ A trust can also be configured by hand in `kuipad.json`:
 ```json
 "trusts": [
   { "realm": "B.TEST", "domain": "b.test",
-    "servers": ["ipa1.b.test"], "anchors": ["<B anchor thumbprint>"] }
+    "servers": ["ipa1.b.test"], "anchors": ["<B anchor thumbprint>"],
+    "sid": "S-1-5-21-1-2-3" }
 ]
 ```
+
+`sid` is optional.
 
 ## On the hosts
 
@@ -117,5 +139,9 @@ realm's servers in `NO_PROXY` when only other realms are behind it.
 * kuipa authenticates the PKINIT chains and protects the trust secret in
   transit. Cross-realm Kerberos and PKINIT themselves stay what Kerberos
   makes them.
-* A front end in `ipa trust-add` for invitations is part of the pending
-  FreeIPA integration.
+* In FreeIPA the commands are `ipa trust-invite` and
+  `ipa trust-add DOMAIN --kuipa-invitation --server=SERVER`, which call
+  these two daemon commands; the realm that issued the invitation then runs
+  `ipa trust-add DOMAIN --type ipa` once for the ID range of the other
+  realm's users. A kuipa trust is always two-way, and `ipa trust-del`
+  removes the partner as well as the trusted domain object.

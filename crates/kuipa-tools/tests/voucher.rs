@@ -101,6 +101,8 @@ impl Ipa {
     /// The same, as the IPA server `name`.
     fn start_named(realm: &Arc<Realm>, public: &str, name: &str) -> Self {
         let info = RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             realm: REALM.into(),
             domain: "voucher.test".into(),
             basedn: "dc=voucher,dc=test".into(),

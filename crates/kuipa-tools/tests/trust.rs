@@ -43,6 +43,8 @@ fn server(
     trusts: Vec<TrustedRealm>,
 ) -> (Arc<EnrollServer>, Thumbprint, Arc<KdcDirectory>) {
     let info = RealmInfo {
+        sid: None,
+        ranges: Vec::new(),
         realm: realm.name.clone(),
         domain: realm.name.to_lowercase(),
         basedn: "dc=test".into(),
@@ -73,6 +75,8 @@ fn server(
 
 fn trust_b(servers: &[&str], anchor: Thumbprint) -> TrustedRealm {
     TrustedRealm {
+        sid: None,
+        ranges: Vec::new(),
         realm: B.into(),
         domain: "b.test".into(),
         servers: servers.iter().map(|s| (*s).to_owned()).collect(),

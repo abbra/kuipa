@@ -509,6 +509,8 @@ mod tests {
                 retired: Vec::new(),
             };
             let info = RealmInfo {
+                sid: None,
+                ranges: Vec::new(),
                 realm: "EXAMPLE.TEST".into(),
                 domain: "example.test".into(),
                 basedn: "dc=example,dc=test".into(),

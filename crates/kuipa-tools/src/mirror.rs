@@ -394,6 +394,8 @@ mod tests {
         .unwrap();
         let thp = *anchor.public().thumbprint();
         let info = RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             servers: vec!["ipa1.example.test".into()],
             ca_certs: vec![b"not really a certificate".to_vec()],
             pkinit_anchors: vec![b"pkinit anchor".to_vec()],

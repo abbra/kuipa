@@ -4,6 +4,7 @@ pub mod config;
 pub mod directory;
 mod getkeytab;
 pub mod http;
+mod ipa_trust;
 pub mod keys;
 pub mod keystore;
 pub mod ledger;
