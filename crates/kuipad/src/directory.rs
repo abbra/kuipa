@@ -2040,13 +2040,21 @@ mod domain_level_tests {
         let mut entry = SearchEntry::default();
         assert!(domain_level_from(&[]).is_err());
         assert!(domain_level_from(std::slice::from_ref(&entry)).is_err());
-        entry.attrs.insert("ipadomainlevel".into(), vec!["1".into()]);
+        entry
+            .attrs
+            .insert("ipadomainlevel".into(), vec!["1".into()]);
         assert_eq!(domain_level_from(std::slice::from_ref(&entry)).unwrap(), 1);
-        entry.attrs.insert("ipadomainlevel".into(), vec!["2".into()]);
+        entry
+            .attrs
+            .insert("ipadomainlevel".into(), vec!["2".into()]);
         assert_eq!(domain_level_from(std::slice::from_ref(&entry)).unwrap(), 2);
-        entry.attrs.insert("ipadomainlevel".into(), vec!["bad".into()]);
+        entry
+            .attrs
+            .insert("ipadomainlevel".into(), vec!["bad".into()]);
         assert!(domain_level_from(std::slice::from_ref(&entry)).is_err());
-        entry.attrs.insert("ipadomainlevel".into(), vec!["2".into(), "3".into()]);
+        entry
+            .attrs
+            .insert("ipadomainlevel".into(), vec!["2".into(), "3".into()]);
         assert!(domain_level_from(&[entry]).is_err());
     }
 }
