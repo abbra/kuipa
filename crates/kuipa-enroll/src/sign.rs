@@ -164,13 +164,9 @@ impl Digest {
     ///
     /// An OpenSSL error.
     pub fn leaf(&self, tree: TreeHash) -> Result<Hash> {
-        merkle::leaf_hash(
-            tree,
-            &Writer::new(LEAF_MAGIC)
-                .u8(self.alg.id())
-                .bytes(&self.value)
-                .finish(),
-        )
+        let mut w = Writer::new(LEAF_MAGIC);
+        w.u8(self.alg.id()).bytes(&self.value);
+        merkle::leaf_hash(tree, &w.finish())
     }
 
     fn write(&self, w: &mut Writer) {
@@ -312,12 +308,9 @@ impl Statement {
     /// batch_root(32) ‖ iat`.
     #[must_use]
     pub(crate) fn log_body(purpose: &str, batch_size: u64, batch_root: &Hash, iat: u64) -> Vec<u8> {
-        Writer::new(STATEMENT_MAGIC)
-            .str(purpose)
-            .u64(batch_size)
-            .fixed(batch_root)
-            .u64(iat)
-            .finish()
+        let mut w = Writer::new(STATEMENT_MAGIC);
+        w.str(purpose).u64(batch_size).fixed(batch_root).u64(iat);
+        w.finish()
     }
 }
 
@@ -346,12 +339,11 @@ impl SignedStatement {
         delegation: &Delegation,
         statement: Statement,
     ) -> Result<Self> {
-        let mut sig = DelegatedSig::new(signing, delegation);
-        sig.sign(
-            signing,
-            STATEMENT_CONTEXT,
-            &Self::signed_part(&statement, &sig),
-        )?;
+        let unsigned = DelegatedSig::unsigned(signing, delegation);
+        let mut w = Writer::new(STATEMENT_MAGIC);
+        statement.write(&mut w);
+        unsigned.write_signed(&mut w);
+        let sig = unsigned.sign(signing, STATEMENT_CONTEXT, &w.finish())?;
         Ok(Self { statement, sig })
     }
 

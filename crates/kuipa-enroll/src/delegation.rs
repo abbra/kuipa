@@ -107,15 +107,15 @@ impl Claim {
     /// with an all-zero anchor for none.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(CLAIM_MAGIC)
-            .u8(1)
+        let mut w = Writer::new(CLAIM_MAGIC);
+        w.u8(1)
             .str(&self.realm)
             .str(&self.server)
             .fixed(self.anchor.as_ref().map_or(&[0; 32], |a| a.as_bytes()))
             .fixed(self.key.as_bytes())
             .u64(self.iat)
-            .u64(self.exp)
-            .finish()
+            .u64(self.exp);
+        w.finish()
     }
 
     /// Decode.
@@ -196,16 +196,16 @@ impl Vouch {
     /// are the signed bytes.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::with_version(VOUCH_MAGIC, 2)
-            .str(&self.realm)
+        let mut w = Writer::with_version(VOUCH_MAGIC, 2);
+        w.str(&self.realm)
             .fixed(self.anchor.as_bytes())
             .u64(self.iat)
             .u64(self.exp)
             .u64(self.size)
             .bytes(&self.root)
             .u64(self.live_size)
-            .bytes(&self.live_root)
-            .finish()
+            .bytes(&self.live_root);
+        w.finish()
     }
 
     /// Decode.
@@ -664,14 +664,14 @@ impl Succession {
     /// are the signed bytes.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(SUCCESSION_MAGIC)
-            .u8(1)
+        let mut w = Writer::new(SUCCESSION_MAGIC);
+        w.u8(1)
             .str(&self.realm)
             .fixed(self.old.as_bytes())
             .fixed(self.new.as_bytes())
             .u64(self.iat)
-            .u64(self.exp)
-            .finish()
+            .u64(self.exp);
+        w.finish()
     }
 
     /// Decode.
@@ -824,12 +824,12 @@ impl SignedSuccession {
     ///
     /// [`Error::Malformed`] if a field is not valid base64url.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        Ok(Writer::new(SIGNED_SUCCESSION_MAGIC)
-            .u8(1)
+        let mut w = Writer::new(SIGNED_SUCCESSION_MAGIC);
+        w.u8(1)
             .str(&self.from.to_string())
             .bytes(&b64::decode(&self.statement)?)
-            .bytes(&b64::decode(&self.signature)?)
-            .finish())
+            .bytes(&b64::decode(&self.signature)?);
+        Ok(w.finish())
     }
 
     /// Decode (not verified).
@@ -1100,6 +1100,47 @@ pub struct Delegation {
     successions: Vec<SignedSuccession>,
 }
 
+/// An unsigned delegation-and-key pair awaiting a signature.
+///
+/// Consuming `self` in [`sign`](Self::sign) produces a [`DelegatedSig`] whose
+/// signature is guaranteed to be populated.
+pub(crate) struct UnsignedDelegatedSig {
+    delegation: Box<[u8]>,
+    signer_key: Box<[u8]>,
+}
+
+impl UnsignedDelegatedSig {
+    /// The delegation and key of `signing`, not yet signed: the signature
+    /// covers both ([`write_signed`](Self::write_signed)), so they come
+    /// first.
+    pub(crate) fn new(signing: &SigningKey, delegation: &Delegation) -> Self {
+        Self {
+            delegation: delegation.to_json().into_bytes().into(),
+            signer_key: signing.public().to_jwk_json().into_bytes().into(),
+        }
+    }
+
+    /// The members the signature covers: the delegation and the key.
+    pub(crate) fn write_signed<'w>(&self, w: &'w mut Writer) -> &'w mut Writer {
+        w.bytes(&self.delegation).bytes(&self.signer_key)
+    }
+
+    /// Sign `signed` under `context`, producing a signed [`DelegatedSig`].
+    pub(crate) fn sign(
+        self,
+        signing: &SigningKey,
+        context: &[u8],
+        signed: &[u8],
+    ) -> Result<DelegatedSig> {
+        let signature = signing.sign_with_context(signed, context)?.into();
+        Ok(DelegatedSig {
+            delegation: self.delegation,
+            signer_key: self.signer_key,
+            signature,
+        })
+    }
+}
+
 /// What a server's signature is under: its [`Delegation`], its signing key
 /// (JWK JSON) and the key's signature over a message that covers both.
 /// Shared by every artifact a server signs for offline checking.
@@ -1111,26 +1152,9 @@ pub(crate) struct DelegatedSig {
 }
 
 impl DelegatedSig {
-    /// The delegation and key of `signing`, not yet signed: the signature
-    /// covers both ([`write_signed`](Self::write_signed)), so they come
-    /// first.
-    pub(crate) fn new(signing: &SigningKey, delegation: &Delegation) -> Self {
-        Self {
-            delegation: delegation.to_json().into_bytes().into(),
-            signer_key: signing.public().to_jwk_json().into_bytes().into(),
-            signature: Box::default(),
-        }
-    }
-
-    /// Sign `signed` under `context`.
-    pub(crate) fn sign(
-        &mut self,
-        signing: &SigningKey,
-        context: &[u8],
-        signed: &[u8],
-    ) -> Result<()> {
-        self.signature = signing.sign_with_context(signed, context)?.into();
-        Ok(())
+    /// Start an unsigned delegation-and-key pair.
+    pub(crate) fn unsigned(signing: &SigningKey, delegation: &Delegation) -> UnsignedDelegatedSig {
+        UnsignedDelegatedSig::new(signing, delegation)
     }
 
     /// The members the signature covers: the delegation and the key.

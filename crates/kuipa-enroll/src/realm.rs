@@ -9,8 +9,8 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use tang_pqc::{
-    Advertisement, AdvertisementBuilder, ExchangeKey, ExchangeKeyPair, Policy, SignedAdvertisement,
-    SigningKey, Thumbprint, VerifyingKey, b64, unix_seconds,
+    Advertisement, AdvertisementBuilder, ExchangeKey, ExchangeKeyPair, Lifetime, Policy,
+    SignedAdvertisement, SigningKey, Thumbprint, VerifyingKey, b64, unix_seconds,
 };
 
 use crate::delegation::Claim;
@@ -532,8 +532,7 @@ impl ServerKeys {
         exp: u64,
         epoch: Option<(u64, crate::epoch::EpochHead)>,
     ) -> Result<SignedAdvertisement> {
-        let signing = [&self.signing];
-        let mut builder = AdvertisementBuilder::new(&signing);
+        let mut builder = AdvertisementBuilder::new(&self.signing);
         for role in KeyRole::ALL {
             for k in self.keys_for(role) {
                 builder = builder.exchange_key_with(k.public(), ROLE_MEMBER, role.as_str());
@@ -561,7 +560,7 @@ impl ServerKeys {
         Ok(builder
             .member(MEMBER_IPA, info.to_value())
             .member(MEMBER_DELEGATION, delegation.to_value())
-            .validity(iat, exp)
+            .validity(Lifetime::new(iat, exp)?)
             .sign()?)
     }
 
