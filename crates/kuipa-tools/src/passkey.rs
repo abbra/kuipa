@@ -12,21 +12,40 @@ use std::io::IsTerminal;
 #[cfg(feature = "soft-fido2")]
 pub mod soft;
 
-use kuipa_fido2::{Assertion, AssertionRequest, Credential, CredentialRequest, Device};
+use kuipa_fido2::{
+    Assertion, AssertionRequest, CoseAlg, Credential, CredentialRequest, Device, UserVerification,
+};
+use native_ossl::util::SecretBuf;
 
 use crate::paths::Error;
 
 /// The authenticators an assertion or a credential comes from: the FIDO2
 /// keys attached to this host (`Fido2`), or a software one in tests.
 pub trait Authenticator {
-    /// An assertion from whichever authenticator holds one of
-    /// `req.allow`, the user verified with `pin` when given.
+    /// An assertion from whichever authenticator holds one of `req.allow`.
     ///
     /// # Errors
     ///
     /// No authenticator, none holding the credential, a wrong PIN, or
     /// another FIDO2 error.
-    fn assert(&self, req: &AssertionRequest<'_>, pin: Option<&str>) -> Result<Assertion, Error>;
+    fn assert(
+        &self,
+        req: &AssertionRequest<'_>,
+        uv: UserVerification<'_>,
+    ) -> Result<Assertion, Error>;
+
+    /// An assertion together with its `hmac-secret` output for `salt`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`assert`](Self::assert), or if the authenticator returned no
+    /// `hmac-secret` output.
+    fn assert_hmac(
+        &self,
+        req: &AssertionRequest<'_>,
+        salt: &[u8; 32],
+        uv: UserVerification<'_>,
+    ) -> Result<(Assertion, SecretBuf), Error>;
 
     /// A new credential with `hmac-secret`, on the first authenticator.
     ///
@@ -80,13 +99,41 @@ fn attached() -> Result<Vec<kuipa_fido2::DeviceInfo>, Error> {
 }
 
 impl Authenticator for Fido2 {
-    fn assert(&self, req: &AssertionRequest<'_>, pin: Option<&str>) -> Result<Assertion, Error> {
+    fn assert(
+        &self,
+        req: &AssertionRequest<'_>,
+        uv: UserVerification<'_>,
+    ) -> Result<Assertion, Error> {
         let mut last = None;
         for info in attached()? {
             touch();
-            match Device::open(&info.path).and_then(|d| d.get_assertion(req, pin)) {
+            match Device::open(&info.path).and_then(|d| d.get_assertion(req, uv)) {
                 Ok(a) => return Ok(a),
                 // Another key may hold it.
+                Err(e) if e.is_no_credentials() => last = Some(e),
+                Err(e) if e.is_pin() => {
+                    return Err(format!("{}: {e} (give the key's PIN)", info.product).into());
+                }
+                Err(e) => return Err(format!("{}: {e}", info.product).into()),
+            }
+        }
+        Err(match last {
+            Some(e) => format!("no attached security key holds the passkey: {e}").into(),
+            None => "no FIDO2 security key answered".into(),
+        })
+    }
+
+    fn assert_hmac(
+        &self,
+        req: &AssertionRequest<'_>,
+        salt: &[u8; 32],
+        uv: UserVerification<'_>,
+    ) -> Result<(Assertion, SecretBuf), Error> {
+        let mut last = None;
+        for info in attached()? {
+            touch();
+            match Device::open(&info.path).and_then(|d| d.get_assertion_hmac(req, salt, uv)) {
+                Ok(a) => return Ok(a),
                 Err(e) if e.is_no_credentials() => last = Some(e),
                 Err(e) if e.is_pin() => {
                     return Err(format!("{}: {e} (give the key's PIN)", info.product).into());
@@ -129,7 +176,7 @@ pub(crate) fn pin_of(secret: &[u8]) -> Result<Option<&str>, Error> {
 
 /// Algorithms for a device's credential, the post-quantum ones first as
 /// FreeIPA offers them: only its `hmac-secret` is used, so any will do.
-pub(crate) const DEVICE_ALGORITHMS: &[i32] = &[
+pub(crate) const DEVICE_ALGORITHMS: &[CoseAlg] = &[
     kuipa_fido2::cose::MLDSA65,
     kuipa_fido2::cose::MLDSA44,
     kuipa_fido2::cose::MLDSA87,
