@@ -434,7 +434,7 @@ impl KeyStore {
     /// I/O errors other than a missing file, or a malformed state.
     pub fn peer_state(&self) -> Result<AnchorState, Error> {
         match fs::read(self.path("peers.state")) {
-            Ok(bytes) => Ok(AnchorState::from_bytes(&bytes)?),
+            Ok(bytes) => Ok(AnchorState::from_trusted_bytes(&bytes)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AnchorState::default()),
             Err(e) => Err(e.into()),
         }
