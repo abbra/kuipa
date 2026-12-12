@@ -81,8 +81,17 @@ optional_policy(`
   allow ipa_helper_t self:capability { setgid setuid };
   allow ipa_helper_t self:process setsched;
   logging_send_audit_msgs(ipa_helper_t)
-  allow ipa_helper_t kuipad_var_lib_t:dir search;
+  allow ipa_helper_t kuipad_var_lib_t:dir { read search };
   read_files_pattern(ipa_helper_t, kuipad_var_lib_t, kuipad_var_lib_t)
+')
+
+# trust-invitation and establish-trust run through the same helper and
+# get their credentials from gssproxy, as the daemon does
+optional_policy(`
+  gen_require(`
+    type ipa_helper_t;
+  ')
+  gssproxy_stream_connect(ipa_helper_t)
 ')
 
 # the web server proxies /ku to the socket of kuipad
