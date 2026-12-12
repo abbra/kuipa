@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use kuipa_enroll::EnrollServer;
-use kuipa_enroll::bundle::{Mode, StageParams};
+use kuipa_enroll::bundle::{StageParams, StageTarget};
 use kuipa_enroll::delegation::Delegation;
 use kuipa_enroll::enrollment::{EnrollmentString, Secret};
 use kuipa_enroll::join::{
@@ -1343,12 +1343,11 @@ fn stage(args: &[String]) -> Result<(), Error> {
     let pg =
         PathBuf::from(std::env::var("KUIPA_PLAYGROUND").map_err(|_| "run inside the playground")?);
     let anchor: Thumbprint = std::fs::read_to_string(pg.join("anchor"))?.trim().parse()?;
-    let (mode, recipient) = match option(args, "--recipient") {
-        Some(path) => (
-            Mode::MachineKey,
-            Some(tang_pqc::ExchangeKey::from_jwk_json(&std::fs::read(path)?)?),
-        ),
-        None if args.iter().any(|a| a == "--secret") => (Mode::Secret, None),
+    let target = match option(args, "--recipient") {
+        Some(path) => {
+            StageTarget::MachineKey(tang_pqc::ExchangeKey::from_jwk_json(&std::fs::read(path)?)?)
+        }
+        None if args.iter().any(|a| a == "--secret") => StageTarget::Secret,
         None => return Err("--recipient JWK or --secret is required".into()),
     };
     let hours: u64 = option(args, "--hours").map_or(Ok(24), |h| h.parse())?;
@@ -1379,8 +1378,7 @@ fn stage(args: &[String]) -> Result<(), Error> {
         KERBEROS_BINDING_LEN,
     )?;
     let params = StageParams {
-        mode,
-        recipient,
+        target,
         not_after: now() + hours * 3600,
     };
     let (request, pending) =
