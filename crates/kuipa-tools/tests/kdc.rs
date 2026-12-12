@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use kuipa_enroll::EnrollServer;
 use kuipa_enroll::anchors::PeerSync;
-use kuipa_enroll::bundle::{Mode, StageParams};
+use kuipa_enroll::bundle::{StageParams, StageTarget};
 use kuipa_enroll::delegation::Delegation;
 use kuipa_enroll::enrollment::{EnrollmentString, Secret};
 use kuipa_enroll::join::{
@@ -1995,8 +1995,7 @@ fn offline_enrollment(world: &Scenario) {
     )
     .unwrap();
     let params = StageParams {
-        mode: Mode::MachineKey,
-        recipient: Some(recipient),
+        target: StageTarget::MachineKey(recipient),
         not_after: now() + 3600,
     };
     let (request, pending) = p
