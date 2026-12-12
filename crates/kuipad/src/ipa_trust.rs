@@ -83,20 +83,34 @@ pub(crate) fn trust_auth_blob(secret: &str, unix_time: u64) -> Vec<u8> {
     blob
 }
 
-/// The attributes of the TDO of the remote domain: `remote_domain`
+/// What the TDO of the remote domain is built from: `remote_domain`
 /// (lower case) and its `NetBIOS` name, `secret` as the text the krbtgt keys
 /// derive from, the gid of the fallback primary group, and the partner's
 /// domain SID where it has one.
-pub(crate) fn tdo_attributes(
-    remote_domain: &str,
-    remote_flat: &str,
-    secret: &str,
-    fallback_gid: u32,
-    sid: Option<&str>,
-    direction: TrustDirection,
-    fips: bool,
-    unix_time: u64,
-) -> Attrs {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tdo<'a> {
+    pub(crate) remote_domain: &'a str,
+    pub(crate) remote_flat: &'a str,
+    pub(crate) secret: &'a str,
+    pub(crate) fallback_gid: u32,
+    pub(crate) sid: Option<&'a str>,
+    pub(crate) direction: TrustDirection,
+    pub(crate) fips: bool,
+    pub(crate) unix_time: u64,
+}
+
+/// The attributes of the TDO described by `tdo`.
+pub(crate) fn tdo_attributes(tdo: &Tdo) -> Attrs {
+    let Tdo {
+        remote_domain,
+        remote_flat,
+        secret,
+        fallback_gid,
+        sid,
+        direction,
+        fips,
+        unix_time,
+    } = *tdo;
     let enctypes = if fips {
         LSA_ENCTYPES
     } else {
@@ -288,22 +302,30 @@ mod tests {
         assert_eq!(make_netbios_name("B.TEST"), "B");
     }
 
+    /// The common TDO of these tests; each overrides what it exercises.
+    fn tdo() -> Tdo<'static> {
+        Tdo {
+            remote_domain: "b.test",
+            remote_flat: "B",
+            secret: SECRET,
+            fallback_gid: 0,
+            sid: None,
+            direction: TrustDirection::Both,
+            fips: false,
+            unix_time: 0,
+        }
+    }
+
     #[test]
     fn tdo_matches_the_reference() {
         // tdo_attributes("b.test", "B", SECRET, 3, False, 0) of the
         // reference (not FIPS: mask 28), plus this layout's additions.
         // The reference has no SID attribute: `ipaNTTrustedDomainSID` is
         // this layout's, and absent here as without a SID.
-        let attrs = tdo_attributes(
-            "b.test",
-            "B",
-            SECRET,
-            0,
-            None,
-            TrustDirection::Both,
-            false,
-            1_700_000_000,
-        );
+        let attrs = tdo_attributes(&Tdo {
+            unix_time: 1_700_000_000,
+            ..tdo()
+        });
         let expect: [(&str, &[&str]); 14] = [
             (
                 "objectClass",
@@ -342,32 +364,21 @@ mod tests {
     #[test]
     fn the_partner_sid_is_an_attribute() {
         let sid = "S-1-5-21-1-2-3";
-        let attrs = tdo_attributes(
-            "b.test",
-            "B",
-            SECRET,
-            0,
-            Some(sid),
-            TrustDirection::Both,
-            false,
-            0,
-        );
+        let attrs = tdo_attributes(&Tdo {
+            sid: Some(sid),
+            ..tdo()
+        });
         assert_eq!(text(&attrs, "ipaNTTrustedDomainSID"), [sid]);
         assert_eq!(attrs.len(), 17);
     }
 
     #[test]
     fn fips_drops_rc4() {
-        let attrs = tdo_attributes(
-            "b.test",
-            "B",
-            SECRET,
-            7,
-            None,
-            TrustDirection::Both,
-            true,
-            0,
-        );
+        let attrs = tdo_attributes(&Tdo {
+            fallback_gid: 7,
+            fips: true,
+            ..tdo()
+        });
         assert_eq!(text(&attrs, "ipaNTSupportedEncryptionTypes"), ["24"]);
         assert_eq!(text(&attrs, "gidNumber"), ["7"]);
     }
@@ -403,7 +414,7 @@ mod tests {
                 trust_principals("A.TEST", "A", "B.TEST", "B", direction),
                 expected
             );
-            let attrs = tdo_attributes("b.test", "B", SECRET, 0, None, direction, false, 0);
+            let attrs = tdo_attributes(&Tdo { direction, ..tdo() });
             assert_eq!(
                 text(&attrs, "ipaNTTrustDirection"),
                 [(direction as u8).to_string()]

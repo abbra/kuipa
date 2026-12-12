@@ -1837,16 +1837,16 @@ impl Directory for LdapDirectory {
             dn_escape(&domain),
             self.cfg.basedn
         );
-        let tdo = ipa_trust::tdo_attributes(
-            &domain,
-            &remote_flat,
-            std::str::from_utf8(password.as_ref())?,
-            self.fallback_gid(&mut conn)?,
-            partner.sid.as_deref(),
+        let tdo = ipa_trust::tdo_attributes(&ipa_trust::Tdo {
+            remote_domain: &domain,
+            remote_flat: &remote_flat,
+            secret: std::str::from_utf8(password.as_ref())?,
+            fallback_gid: self.fallback_gid(&mut conn)?,
+            sid: partner.sid.as_deref(),
             direction,
-            ipa_trust::fips_enabled(),
-            tang_pqc::now(),
-        );
+            fips: ipa_trust::fips_enabled(),
+            unix_time: tang_pqc::now(),
+        });
         Self::upsert_tdo(&mut conn, &tdo_dn, &tdo)?;
         for p in ipa_trust::trust_principals(
             &self.cfg.realm,
