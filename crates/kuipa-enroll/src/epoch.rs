@@ -280,21 +280,21 @@ impl SignedEpoch {
         true
     }
 
-    /// Check the entry's own signatures — each by a key named in the
-    /// entry's anchor set — and return the thumbprints whose signatures
-    /// verified, for [`verify_chain`] to match against proven keys.
+    /// Decode `self.entry` and check every signature against the anchor set
+    /// named inside the decoded entry, returning a [`VerifiedEpoch`].
     ///
     /// # Errors
     ///
-    /// [`Error::Malformed`] for an unparsable key or signature,
+    /// [`Error::Malformed`] for an unparsable entry, key, or signature,
     /// [`Error::UntrustedAnchor`] for no signatures, a signer outside the
     /// entry's anchors, or a bad signature or disallowed algorithm.
-    pub fn verify(&self, epoch: &AnchorEpoch, policy: &Policy) -> Result<BTreeSet<Thumbprint>> {
+    pub fn verify(&self, policy: &Policy) -> Result<VerifiedEpoch> {
         if self.signatures.is_empty() {
             return Err(Error::UntrustedAnchor);
         }
         let statement = b64::decode(&self.entry)?;
-        let mut verified = BTreeSet::new();
+        let epoch = self.statement()?;
+        let mut signers = BTreeSet::new();
         for s in &self.signatures {
             let key = VerifyingKey::from_jwk_json(s.anchor.to_string().as_bytes())
                 .map_err(|_| Error::Malformed("epoch signature key"))?;
@@ -303,9 +303,31 @@ impl SignedEpoch {
             }
             key.verify_with_context(&statement, EPOCH_CONTEXT, &b64::decode(&s.signature)?)
                 .map_err(|_| Error::UntrustedAnchor)?;
-            verified.insert(*key.thumbprint());
+            signers.insert(*key.thumbprint());
         }
-        Ok(verified)
+        Ok(VerifiedEpoch { epoch, signers })
+    }
+}
+
+/// A verified epoch entry together with the thumbprints of the anchors whose
+/// signatures verified against the entry's own anchor set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedEpoch {
+    epoch: AnchorEpoch,
+    signers: BTreeSet<Thumbprint>,
+}
+
+impl VerifiedEpoch {
+    /// The verified epoch statement.
+    #[must_use]
+    pub const fn epoch(&self) -> &AnchorEpoch {
+        &self.epoch
+    }
+
+    /// The anchor thumbprints whose signatures verified.
+    #[must_use]
+    pub const fn signers(&self) -> &BTreeSet<Thumbprint> {
+        &self.signers
     }
 }
 
@@ -364,9 +386,10 @@ pub fn verify_chain(
     let mut trusted: BTreeSet<Thumbprint> = pins.iter().copied().collect();
     let mut adjacency: BTreeMap<Thumbprint, Vec<Thumbprint>> = BTreeMap::new();
     for signed in entries {
-        let epoch = signed
-            .statement()
-            .map_err(|_| "the anchor log is malformed".to_string())?;
+        let verified = signed
+            .verify(policy)
+            .map_err(|_| "the anchor log is not signed by the anchors it names".to_string())?;
+        let epoch = verified.epoch();
         if epoch.realm != realm {
             return Err("the anchor log is for another realm".into());
         }
@@ -382,11 +405,8 @@ pub fn verify_chain(
             })?;
             adjacency.entry(st.old).or_default().push(st.new);
         }
-        let signed_by = signed
-            .verify(&epoch, policy)
-            .map_err(|_| "the anchor log is not signed by the anchors it names".to_string())?;
         let proven = closure(&trusted, &adjacency);
-        if !signed_by.iter().any(|a| proven.contains(a)) {
+        if !verified.signers().iter().any(|a| proven.contains(a)) {
             return Err(
                 "this part of the anchor log is not signed by an anchor this host can vouch for"
                     .into(),

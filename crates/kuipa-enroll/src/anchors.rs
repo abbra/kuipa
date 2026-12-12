@@ -501,13 +501,75 @@ impl AnchorState {
         }
         w.finish()
     }
+}
 
-    /// Decode, without checking signatures (see [`Self::admit`]).
+/// An anchor state decoded from untrusted wire bytes, whose signatures and
+/// membership have not yet been verified.
+///
+/// Only [`admit`](Self::admit) turns this into an [`AnchorState`] that can be
+/// merged into local state or passed to [`Trust::compute`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnverifiedAnchorState(AnchorState);
+
+impl From<AnchorState> for UnverifiedAnchorState {
+    fn from(state: AnchorState) -> Self {
+        Self(state)
+    }
+}
+
+impl UnverifiedAnchorState {
+    /// Decode wire bytes without checking signatures.
     ///
     /// # Errors
     ///
     /// [`Error::Malformed`].
     pub fn from_bytes(buf: &[u8]) -> Result<Self> {
+        Ok(Self(AnchorState::decode_raw(buf)?))
+    }
+
+    /// Combine another unverified wire fragment into this one before calling
+    /// [`admit`](Self::admit).
+    pub fn merge_unverified(&mut self, other: &Self, clock: &GenerationClock) {
+        agirru_crdt::Merge::merge(&mut self.0, &other.0, clock);
+    }
+
+    /// Keep only entries that pass [`AnchorState::check`] against the keys here
+    /// and in `local`, belong to `servers`, and are not vouches by `own` (if
+    /// this server is an anchor), returning an admitted [`AnchorState`].
+    #[must_use]
+    pub fn admit(
+        mut self,
+        local: &AnchorState,
+        servers: &BTreeSet<String>,
+        own: Option<&Thumbprint>,
+        realm: &str,
+        policy: &Policy,
+        now: u64,
+    ) -> AnchorState {
+        let inbound = self.0.clone();
+        self.0.slots_mut().retain(|_, s| match &s.entry {
+            Entry::Claim(c) if !servers.contains(&c.server) => false,
+            Entry::Vouch(v) if Some(&v.vouch().anchor) == own => false,
+            e => inbound.check(e, Some(local), realm, policy, now).is_ok(),
+        });
+        self.0
+    }
+}
+
+impl AnchorState {
+    /// Decode a trusted local persistence file (already admitted when saved).
+    ///
+    /// For untrusted wire bytes from a peer, use
+    /// [`UnverifiedAnchorState::from_bytes`] and [`UnverifiedAnchorState::admit`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`].
+    pub fn from_trusted_bytes(buf: &[u8]) -> Result<Self> {
+        Self::decode_raw(buf)
+    }
+
+    fn decode_raw(buf: &[u8]) -> Result<Self> {
         let mut r = Reader::new(buf, STATE_MAGIC, "anchor state")?;
         if r.u8()? != 1 {
             return Err(Error::Malformed("anchor state version"));
@@ -630,28 +692,6 @@ impl AnchorState {
             },
         );
         Ok(true)
-    }
-
-    /// Keep only the inbound entries (this state) that pass
-    /// [`Self::check`] against the keys here and in `local`, belong to
-    /// `servers`, and are not vouches by this server's `own` anchor (if it
-    /// has one): this server is the only source of those.  Applied to every
-    /// inbound state before merging.
-    pub fn admit(
-        &mut self,
-        local: &Self,
-        servers: &BTreeSet<String>,
-        own: Option<&Thumbprint>,
-        realm: &str,
-        policy: &Policy,
-        now: u64,
-    ) {
-        let inbound = self.clone();
-        self.slots_mut().retain(|_, s| match &s.entry {
-            Entry::Claim(c) if !servers.contains(&c.server) => false,
-            Entry::Vouch(v) if Some(&v.vouch().anchor) == own => false,
-            e => inbound.check(e, Some(local), realm, policy, now).is_ok(),
-        });
     }
 
     /// Drop what is no longer wanted at `now`: claims and vouches that no
@@ -832,7 +872,7 @@ impl<'de> Deserialize<'de> for AnchorState {
         // Owned: a streaming decoder (CBOR from a reader) can only lend
         // byte strings that fit its scratch buffer.
         let bytes = d.deserialize_byte_buf(Bytes)?;
-        Self::from_bytes(&bytes).map_err(de::Error::custom)
+        Self::decode_raw(&bytes).map_err(de::Error::custom)
     }
 }
 
@@ -1483,7 +1523,7 @@ mod tests {
             "other realm"
         );
         assert!(state.put(entry, REALM, &p, NOW, &clock).unwrap());
-        let back = AnchorState::from_bytes(&state.to_bytes()).unwrap();
+        let back = AnchorState::from_trusted_bytes(&state.to_bytes()).unwrap();
         assert_eq!(back.successions().collect::<Vec<_>>(), [&succession]);
 
         // Kerberos attests a's new claim to b, which switches to the new
@@ -1734,15 +1774,14 @@ mod tests {
         assert!(two.merge(&one, &clock));
         assert!(!two.merge(&one, &clock));
         assert_eq!(one, two);
-        let back = AnchorState::from_bytes(&one.to_bytes()).unwrap();
+        let back = AnchorState::from_trusted_bytes(&one.to_bytes()).unwrap();
         assert_eq!(back, one);
         let json = serde_json::to_vec(&one).unwrap();
         assert_eq!(serde_json::from_slice::<AnchorState>(&json).unwrap(), one);
 
         // Inbound: a's own vouch is dropped at a, a vouch whose key is
         // unknown is dropped, a claim of a non-member is dropped.
-        let mut inbound = one.clone();
-        inbound.admit(
+        let inbound = UnverifiedAnchorState::from(one.clone()).admit(
             &AnchorState::default(),
             &all,
             Some(&a.thp()),
@@ -1756,7 +1795,7 @@ mod tests {
         keyless
             .insert(Entry::Vouch(one.vouch(&b.thp()).unwrap().clone()), &clock)
             .unwrap();
-        keyless.admit(
+        let keyless = UnverifiedAnchorState::from(keyless).admit(
             &AnchorState::default(),
             &all,
             Some(&a.thp()),
@@ -1765,8 +1804,7 @@ mod tests {
             NOW,
         );
         assert!(keyless.is_empty());
-        let mut stranger = one.clone();
-        stranger.admit(
+        let stranger = UnverifiedAnchorState::from(one.clone()).admit(
             &AnchorState::default(),
             &servers(&["a"]),
             Some(&a.thp()),
@@ -1833,7 +1871,7 @@ mod tests {
         let base_summary = one.entry_summary().unwrap().clone();
         // A decoded copy has no cache: its summary is computed afresh.
         let fresh = |s: &AnchorState| {
-            AnchorState::from_bytes(&s.to_bytes())
+            AnchorState::from_trusted_bytes(&s.to_bytes())
                 .unwrap()
                 .entry_summary()
                 .unwrap()
@@ -1860,8 +1898,7 @@ mod tests {
         assert!(merged.merge(&two, &clock));
         assert_eq!(merged.digest().unwrap(), encoded(&merged));
         assert_eq!(*merged.entry_summary().unwrap(), fresh(&merged));
-        let mut admitted = two.clone();
-        admitted.admit(
+        let admitted = UnverifiedAnchorState::from(two.clone()).admit(
             &AnchorState::default(),
             &all,
             Some(&a.thp()),
@@ -1877,7 +1914,7 @@ mod tests {
         assert_ne!(retained, two);
         assert_eq!(retained.digest().unwrap(), encoded(&retained));
         assert_eq!(*retained.entry_summary().unwrap(), fresh(&retained));
-        let decoded = AnchorState::from_bytes(&two.to_bytes()).unwrap();
+        let decoded = AnchorState::from_trusted_bytes(&two.to_bytes()).unwrap();
         assert_eq!(decoded.digest().unwrap(), two.digest().unwrap());
     }
 
@@ -1930,7 +1967,7 @@ mod tests {
         let clock = GenerationClock::new();
         let mut original = AnchorState::default();
         server.step(&mut original, NOW, &[], &servers(&["a"]), &clock);
-        let mut loaded = AnchorState::from_bytes(&original.to_bytes()).unwrap();
+        let mut loaded = AnchorState::from_trusted_bytes(&original.to_bytes()).unwrap();
         let engine_clock = GenerationClock::new();
         loaded.rebase_generations(&engine_clock);
         assert_eq!(
