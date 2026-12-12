@@ -45,7 +45,75 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const IV_LEN: usize = 12;
 
-/// The pin configuration.
+/// A validated Tang server endpoint (guaranteed non-empty URL).
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    url: String,
+    adv: Option<PathBuf>,
+    ca: Option<PathBuf>,
+}
+
+impl Endpoint {
+    /// Construct a validated endpoint.
+    ///
+    /// # Errors
+    ///
+    /// If `url` is empty.
+    pub fn new(url: impl Into<String>, ca: Option<PathBuf>) -> Result<Self, Error> {
+        let url = url.into();
+        if url.is_empty() {
+            return Err("the configuration needs a \"url\"".into());
+        }
+        Ok(Self { url, adv: None, ca })
+    }
+
+    /// Use an offline advertisement file instead of fetching `GET /adv`.
+    #[must_use]
+    pub fn with_adv(mut self, adv: PathBuf) -> Self {
+        self.adv = Some(adv);
+        self
+    }
+
+    /// The endpoint URL.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn base(&self) -> &str {
+        self.url.trim_end_matches('/')
+    }
+}
+
+/// Validated encryption configuration: an [`Endpoint`] plus a parsed signing
+/// key [`Thumbprint`].
+#[derive(Clone, Debug)]
+pub struct EncryptConfig {
+    endpoint: Endpoint,
+    thp: Thumbprint,
+}
+
+impl EncryptConfig {
+    /// Pair an [`Endpoint`] with a trusted signing-key [`Thumbprint`].
+    #[must_use]
+    pub fn new(endpoint: Endpoint, thp: Thumbprint) -> Self {
+        Self { endpoint, thp }
+    }
+
+    /// The target endpoint.
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The pinned signing-key thumbprint.
+    #[must_use]
+    pub const fn thp(&self) -> &Thumbprint {
+        &self.thp
+    }
+}
+
+/// Raw JSON pin configuration as passed on the command line.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Config {
     /// The Tang URL, e.g. `https://ipa1.example.test/ipa/ku/tang`.
@@ -75,8 +143,43 @@ impl FromStr for Config {
 }
 
 impl Config {
-    fn base(&self) -> &str {
-        self.url.trim_end_matches('/')
+    /// Extract the validated [`Endpoint`].
+    ///
+    /// # Errors
+    ///
+    /// If `url` is empty.
+    pub fn endpoint(&self) -> Result<Endpoint, Error> {
+        let mut endpoint = Endpoint::new(self.url.clone(), self.ca.clone())?;
+        if let Some(adv) = &self.adv {
+            endpoint = endpoint.with_adv(adv.clone());
+        }
+        Ok(endpoint)
+    }
+
+    /// Validate into an [`EncryptConfig`] with a parsed signing thumbprint.
+    /// If `thp` is missing, queries the endpoint's advertisement to include
+    /// the advertised signing keys in the error message.
+    ///
+    /// # Errors
+    ///
+    /// Missing/unparseable `thp`, empty `url`, or a network error while
+    /// listing advertised keys.
+    pub fn into_encrypt_config(self) -> Result<EncryptConfig, Error> {
+        let endpoint = self.endpoint()?;
+        let Some(thp) = self.thp else {
+            let keys: Vec<String> = signing_keys(&endpoint)?
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            return Err(format!(
+                "the configuration needs \"thp\": the signing key to trust; {} advertises {}",
+                endpoint.url(),
+                keys.join(", ")
+            )
+            .into());
+        };
+        let pinned: Thumbprint = thp.parse().map_err(|_| "\"thp\" is not a thumbprint")?;
+        Ok(EncryptConfig::new(endpoint, pinned))
     }
 }
 
@@ -137,60 +240,48 @@ fn get_adv(
     Ok(Some(SignedAdvertisement::from_json(&body(response)?)?))
 }
 
-/// The advertisement at `url` (or from `adv`), not yet verified.
+/// The advertisement at `endpoint` (or from its offline file), not yet verified.
 ///
 /// # Errors
 ///
 /// A network error or a malformed advertisement.
-pub fn advertisement(config: &Config) -> Result<SignedAdvertisement, Error> {
-    if let Some(file) = &config.adv {
+pub fn advertisement(endpoint: &Endpoint) -> Result<SignedAdvertisement, Error> {
+    if let Some(file) = &endpoint.adv {
         return Ok(SignedAdvertisement::from_json(&std::fs::read(file)?)?);
     }
     get_adv(
-        &client(config.ca.as_deref())?,
-        &format!("{}/adv", config.base()),
+        &client(endpoint.ca.as_deref())?,
+        &format!("{}/adv", endpoint.base()),
     )?
-    .ok_or_else(|| format!("{}/adv: not found", config.base()).into())
+    .ok_or_else(|| format!("{}/adv: not found", endpoint.base()).into())
 }
 
-/// The signing keys `url` advertises, for choosing `thp`.
+/// The signing keys `endpoint` advertises, for choosing `thp`.
 ///
 /// # Errors
 ///
 /// As for [`advertisement`].
-pub fn signing_keys(config: &Config) -> Result<Vec<Thumbprint>, Error> {
-    Ok(advertisement(config)?.advertised_signing_keys()?)
+pub fn signing_keys(endpoint: &Endpoint) -> Result<Vec<Thumbprint>, Error> {
+    Ok(advertisement(endpoint)?.advertised_signing_keys()?)
 }
 
 /// Encrypt `plaintext` for `config`: the compact JWE.
 ///
 /// # Errors
 ///
-/// No `thp`, an advertisement that does not verify against it, a network
-/// error, or an OpenSSL error.
-pub fn encrypt(config: &Config, plaintext: &[u8]) -> Result<String, Error> {
-    let advertised = advertisement(config)?;
-    let Some(thp) = &config.thp else {
-        let keys: Vec<String> = advertised
-            .advertised_signing_keys()?
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        return Err(format!(
-            "the configuration needs \"thp\": the signing key to trust; {} advertises {}",
-            config.url,
-            keys.join(", ")
-        )
-        .into());
-    };
-    let pinned: Thumbprint = thp.parse().map_err(|_| "\"thp\" is not a thumbprint")?;
+/// An advertisement that does not verify against the pinned thumbprint, a
+/// network error, or an OpenSSL error.
+pub fn encrypt(config: &EncryptConfig, plaintext: &[u8]) -> Result<String, Error> {
+    let endpoint = config.endpoint();
+    let advertised = advertisement(endpoint)?;
+    let pinned = *config.thp();
     let adv = match advertised.verify(&pinned) {
         Ok(adv) => adv,
         // After a rotation the pinned key is retired: Tang servers sign
         // `adv/{thp}` with it too.
-        Err(_) if config.adv.is_none() => get_adv(
-            &client(config.ca.as_deref())?,
-            &format!("{}/adv/{pinned}", config.base()),
+        Err(_) if endpoint.adv.is_none() => get_adv(
+            &client(endpoint.ca.as_deref())?,
+            &format!("{}/adv/{pinned}", endpoint.base()),
         )?
         .ok_or("the advertisement is not signed by the pinned key")?
         .verify(&pinned)
@@ -199,11 +290,11 @@ pub fn encrypt(config: &Config, plaintext: &[u8]) -> Result<String, Error> {
     };
     let (binding, key) = adv.provision(None)?;
     let mut pin = json!({
-        "url": config.url,
+        "url": endpoint.url(),
         "thp": pinned.to_string(),
         "binding": b64::encode(&binding.to_bytes()),
     });
-    if let Some(ca) = &config.ca {
+    if let Some(ca) = &endpoint.ca {
         pin["ca"] = ca.display().to_string().into();
     }
     let header = json!({
@@ -231,9 +322,9 @@ struct Jwe {
     url: String,
     ca: Option<PathBuf>,
     binding: Binding,
-    iv: Vec<u8>,
+    iv: [u8; IV_LEN],
     ciphertext: Vec<u8>,
-    tag: Vec<u8>,
+    tag: [u8; TAG_LEN],
 }
 
 fn parse(jwe: &str) -> Result<Jwe, Error> {
@@ -255,14 +346,16 @@ fn parse(jwe: &str) -> Result<Jwe, Error> {
         pin["binding"].as_str().ok_or_else(malformed)?,
     )?)?;
     let ca = pin["ca"].as_str().map(PathBuf::from);
+    let iv = b64::decode_array::<IV_LEN>(iv).map_err(|_| malformed())?;
+    let tag = b64::decode_array::<TAG_LEN>(tag).map_err(|_| malformed())?;
     Ok(Jwe {
         protected: protected.to_owned(),
         url,
         ca,
         binding,
-        iv: b64::decode(iv)?,
+        iv,
         ciphertext: b64::decode(ciphertext)?,
-        tag: b64::decode(tag)?,
+        tag,
     })
 }
 
@@ -274,14 +367,6 @@ fn parse(jwe: &str) -> Result<Jwe, Error> {
 /// does not authenticate.
 pub fn decrypt(jwe: &str) -> Result<SecretBuf, Error> {
     let jwe = parse(jwe)?;
-    let iv: [u8; IV_LEN] = jwe
-        .iv
-        .as_slice()
-        .try_into()
-        .map_err(|_| "not a kuipa JWE")?;
-    if jwe.tag.len() != TAG_LEN {
-        return Err("not a kuipa JWE".into());
-    }
     let http = client(jwe.ca.as_deref())?;
     let base = jwe.url.trim_end_matches('/');
     let kid = jwe.binding.kid();
@@ -299,10 +384,13 @@ pub fn decrypt(jwe: &str) -> Result<SecretBuf, Error> {
         .error_for_status()?;
     let key = pending.finish(&RecoveryResponse::from_bytes(&body(response)?)?)?;
     let sealed = [jwe.ciphertext.as_slice(), &jwe.tag].concat();
-    Ok(
-        open_with(key.as_ref(), &iv, Some(jwe.protected.as_bytes()), &sealed)
-            .map_err(|_| "the JWE does not authenticate")?,
+    Ok(open_with(
+        key.as_ref(),
+        &jwe.iv,
+        Some(jwe.protected.as_bytes()),
+        &sealed,
     )
+    .map_err(|_| "the JWE does not authenticate")?)
 }
 
 #[cfg(test)]
@@ -314,7 +402,7 @@ mod tests {
         let c = r#"{"url":"http://t/","thp":"x","binding":"ignored"}"#
             .parse::<Config>()
             .unwrap();
-        assert_eq!(c.base(), "http://t");
+        assert_eq!(c.endpoint().unwrap().base(), "http://t");
         assert!(r#"{"thp":"x"}"#.parse::<Config>().is_err());
         assert!(r#"{"url":""}"#.parse::<Config>().is_err());
     }

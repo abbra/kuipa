@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use tang_pqc_clevis::{Config, Error};
+use tang_pqc_clevis::{Config, Endpoint, Error};
 
 #[derive(Parser)]
 #[command(
@@ -85,7 +85,7 @@ fn stdin() -> Result<Vec<u8>, Error> {
 }
 
 fn encrypt(config: &str) -> Result<(), Error> {
-    let config: Config = config.parse()?;
+    let config = config.parse::<Config>()?.into_encrypt_config()?;
     let jwe = tang_pqc_clevis::encrypt(&config, &stdin()?)?;
     println!("{jwe}");
     Ok(())
@@ -99,12 +99,8 @@ fn decrypt() -> Result<(), Error> {
 }
 
 fn adv(url: &str, ca: Option<&str>) -> Result<(), Error> {
-    let config = Config {
-        url: url.to_owned(),
-        ca: ca.map(PathBuf::from),
-        ..Config::default()
-    };
-    for thp in tang_pqc_clevis::signing_keys(&config)? {
+    let endpoint = Endpoint::new(url, ca.map(PathBuf::from))?;
+    for thp in tang_pqc_clevis::signing_keys(&endpoint)? {
         println!("{thp}");
     }
     Ok(())
