@@ -768,6 +768,28 @@ pub struct Seal {
     pub bindings: Vec<String>,
 }
 
+/// The public view of a [`Seal`], with private session-key slots and
+/// registered binding hashes stripped by construction.
+///
+/// Only constructible via [`Seal::to_public`], ensuring [`Descriptor::sign`]
+/// can never accidentally leak wrapped private session keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PublicSeal(Seal);
+
+impl Seal {
+    /// Project this stored seal into a [`PublicSeal`] safe for signing into a
+    /// [`Descriptor`], stripping private session-key slots and binding hashes.
+    #[must_use]
+    pub fn to_public(&self) -> PublicSeal {
+        let mut public = self.clone();
+        for k in &mut public.session_keys {
+            k.slots.clear();
+        }
+        public.bindings.clear();
+        PublicSeal(public)
+    }
+}
+
 /// Who shares a seal: users, user and host groups (by the directory's
 /// `memberOf`), hosts and services, as the signing policy names signers.
 pub type Members = crate::sign::Signers;
@@ -854,10 +876,9 @@ struct KemBox {
 
 impl KemBox {
     fn to_bytes(&self, magic: [u8; 4]) -> Vec<u8> {
-        Writer::new(magic)
-            .bytes(&self.ciphertext)
-            .bytes(&self.sealed)
-            .finish()
+        let mut w = Writer::new(magic);
+        w.bytes(&self.ciphertext).bytes(&self.sealed);
+        w.finish()
     }
 
     fn from_bytes(bytes: &[u8], magic: [u8; 4], what: &'static str) -> Result<Self> {
@@ -930,12 +951,18 @@ impl SessionKey {
                 continue;
             }
             let (ct, secret) = ek.encapsulate()?;
-            let k = session_slot_key(secret.as_ref(), seal, self.epoch, server, &ct)?;
+            let k = primitives::OneShotKey::try_new(session_slot_key(
+                secret.as_ref(),
+                seal,
+                self.epoch,
+                server,
+                &ct,
+            )?)?;
             self.slots.push(SessionKeySlot {
                 server: server.clone(),
                 kid,
                 ct: b64::encode(&ct),
-                wrapped: b64::encode(&primitives::seal(k.as_ref(), jwk.as_ref())?),
+                wrapped: b64::encode(&k.seal(jwk.as_ref())?),
             });
             added = true;
         }
@@ -958,8 +985,15 @@ impl SessionKey {
             };
             let ct = b64::decode(&slot.ct)?;
             let secret = own.decapsulate(&ct)?;
-            let k = session_slot_key(secret.as_ref(), seal, self.epoch, &slot.server, &ct)?;
-            let jwk = primitives::open(k.as_ref(), &b64::decode(&slot.wrapped)?)
+            let k = primitives::OneShotKey::try_new(session_slot_key(
+                secret.as_ref(),
+                seal,
+                self.epoch,
+                &slot.server,
+                &ct,
+            )?)?;
+            let jwk = k
+                .open(&b64::decode(&slot.wrapped)?)
                 .map_err(|_| Error::Malformed("session key slot"))?;
             return Ok(ExchangeKeyPair::from_jwk(jwk.as_ref())?);
         }
@@ -1011,9 +1045,9 @@ impl ReleasedKeys {
         }
         let plain = SecretBuf::new(plain.finish());
         let (ct, secret) = device.encapsulate()?;
-        let k = released_key(secret.as_ref(), seal, &ct)?;
+        let k = primitives::OneShotKey::try_new(released_key(secret.as_ref(), seal, &ct)?)?;
         Ok(Self(KemBox {
-            sealed: primitives::seal(k.as_ref(), plain.as_ref())?.into(),
+            sealed: k.seal(plain.as_ref())?.into(),
             ciphertext: ct.into(),
         }))
     }
@@ -1029,8 +1063,12 @@ impl ReleasedKeys {
         seal: &SealId,
     ) -> Result<Vec<(u64, ExchangeKeyPair)>> {
         let secret = device.decapsulate(&self.0.ciphertext)?;
-        let k = released_key(secret.as_ref(), seal, &self.0.ciphertext)?;
-        let plain = primitives::open(k.as_ref(), &self.0.sealed).map_err(|_| Error::BadResponse)?;
+        let k = primitives::OneShotKey::try_new(released_key(
+            secret.as_ref(),
+            seal,
+            &self.0.ciphertext,
+        )?)?;
+        let plain = k.open(&self.0.sealed).map_err(|_| Error::BadResponse)?;
         let mut r = Reader::new(plain.as_ref(), EPOCH_KEYS_MAGIC, "released keys")?;
         let n = r.u64()?;
         let mut keys = Vec::new();
@@ -1118,17 +1156,27 @@ impl SessionSealedFile {
         let committed = commitment_data(&principal, &seal.id);
         let a = tang_pqc::primitives::random_secret(32)?;
         let (ct_e, secret_e) = current.public()?.encapsulate()?;
-        let k_e = epoch_share_key(secret_e.as_ref(), &committed, current.epoch, &ct_e)?;
+        let k_e = primitives::OneShotKey::try_new(epoch_share_key(
+            secret_e.as_ref(),
+            &committed,
+            current.epoch,
+            &ct_e,
+        )?)?;
         let (devices, b) = device_slots(seal, &committed)?;
-        let dek = data_key(suite(&ct_e)?, a.as_ref(), b.as_ref(), &committed)?;
+        let dek = primitives::OneShotKey::try_new(data_key(
+            suite(&ct_e)?,
+            a.as_ref(),
+            b.as_ref(),
+            &committed,
+        )?)?;
         Ok(Self {
-            wrapped_a: primitives::seal(k_e.as_ref(), a.as_ref())?.into(),
+            wrapped_a: k_e.seal(a.as_ref())?.into(),
             ciphertext_e: ct_e.into(),
             principal,
             seal: seal.id,
             epoch: current.epoch,
             devices,
-            ciphertext: primitives::seal(dek.as_ref(), contents)?.into(),
+            ciphertext: dek.seal(contents)?.into(),
         })
     }
 
@@ -1152,21 +1200,21 @@ impl SessionSealedFile {
     pub fn open(&self, epoch_key: &ExchangeKeyPair, device: &dyn DeviceKey) -> Result<SecretBuf> {
         let committed = commitment_data(&self.principal, &self.seal);
         let secret_e = epoch_key.decapsulate(&self.ciphertext_e)?;
-        let k_e = epoch_share_key(
+        let k_e = primitives::OneShotKey::try_new(epoch_share_key(
             secret_e.as_ref(),
             &committed,
             self.epoch,
             &self.ciphertext_e,
-        )?;
-        let a = primitives::open(k_e.as_ref(), &self.wrapped_a).map_err(|_| Error::BadResponse)?;
+        )?)?;
+        let a = k_e.open(&self.wrapped_a).map_err(|_| Error::BadResponse)?;
         let b = open_device_share(&self.devices, device, &committed)?;
-        let dek = data_key(
+        let dek = primitives::OneShotKey::try_new(data_key(
             suite(&self.ciphertext_e)?,
             a.as_ref(),
             b.as_ref(),
             &committed,
-        )?;
-        primitives::open(dek.as_ref(), &self.ciphertext).map_err(|_| Error::BadResponse)
+        )?)?;
+        dek.open(&self.ciphertext).map_err(|_| Error::BadResponse)
     }
 
     /// Encode.
@@ -1187,7 +1235,8 @@ impl SessionSealedFile {
         for d in &self.devices {
             d.write(&mut w);
         }
-        w.bytes(&self.ciphertext).finish()
+        w.bytes(&self.ciphertext);
+        w.finish()
     }
 
     /// Decode.
@@ -1237,10 +1286,15 @@ fn device_slots(seal: &Seal, committed: &[u8]) -> Result<(Vec<DeviceSlot>, Secre
     for d in &seal.devices {
         let public = d.public()?;
         let (ct, secret) = public.encapsulate()?;
-        let key = device_key(secret.as_ref(), committed, public.kid(), &ct)?;
+        let key = primitives::OneShotKey::try_new(device_key(
+            secret.as_ref(),
+            committed,
+            public.kid(),
+            &ct,
+        )?)?;
         devices.push(DeviceSlot {
             id: *public.kid(),
-            wrapped: primitives::seal(key.as_ref(), b.as_ref())?.into(),
+            wrapped: key.seal(b.as_ref())?.into(),
             ciphertext: ct.into(),
         });
     }
@@ -1264,8 +1318,13 @@ fn open_device_share(
             "a device registered when the file was sealed",
         ))?;
     let secret = device.decapsulate(&slot.ciphertext)?;
-    let key = device_key(secret.as_ref(), committed, &slot.id, &slot.ciphertext)?;
-    primitives::open(key.as_ref(), &slot.wrapped).map_err(|_| Error::BadResponse)
+    let key = primitives::OneShotKey::try_new(device_key(
+        secret.as_ref(),
+        committed,
+        &slot.id,
+        &slot.ciphertext,
+    )?)?;
+    key.open(&slot.wrapped).map_err(|_| Error::BadResponse)
 }
 
 impl Seal {
@@ -1348,7 +1407,7 @@ impl fmt::Debug for Descriptor {
 }
 
 impl Descriptor {
-    /// Sign `seal` of `realm` as of `iat`.
+    /// Sign a [`PublicSeal`] of `realm` as of `iat`.
     ///
     /// # Errors
     ///
@@ -1357,28 +1416,37 @@ impl Descriptor {
         signing: &SigningKey,
         delegation: &Delegation,
         realm: &str,
-        seal: &Seal,
+        seal: &PublicSeal,
         iat: u64,
         max_age: u64,
     ) -> Result<Self> {
         let body = serde_json::to_vec(&DescriptorBody {
             realm: realm.to_owned(),
-            seal: seal.clone(),
+            seal: seal.0.clone(),
             iat,
             max_age,
         })
         .map_err(|_| Error::Malformed("seal descriptor"))?;
         let body: Box<[u8]> = body.into();
-        let mut sig = DelegatedSig::new(signing, delegation);
-        sig.sign(signing, DESCRIPTOR_CONTEXT, &Self::signed_part(&body, &sig))?;
+        let unsigned = DelegatedSig::unsigned(signing, delegation);
+        let signed = Self::signed_part_with(&body, |w| {
+            unsigned.write_signed(w);
+        });
+        let sig = unsigned.sign(signing, DESCRIPTOR_CONTEXT, &signed)?;
         Ok(Self { body, sig })
     }
 
-    fn signed_part(body: &[u8], sig: &DelegatedSig) -> Vec<u8> {
+    fn signed_part_with(body: &[u8], write_sig: impl FnOnce(&mut Writer)) -> Vec<u8> {
         let mut w = Writer::new(DESCRIPTOR_MAGIC);
         w.bytes(body);
-        sig.write_signed(&mut w);
+        write_sig(&mut w);
         w.finish()
+    }
+
+    fn signed_part(body: &[u8], sig: &DelegatedSig) -> Vec<u8> {
+        Self::signed_part_with(body, |w| {
+            sig.write_signed(w);
+        })
     }
 
     /// Verify the signature and the delegation as of the descriptor's own
@@ -1491,6 +1559,34 @@ impl VerifiedDescriptor {
     #[must_use]
     pub fn fresh_at(&self, now: u64) -> bool {
         now.saturating_sub(self.iat) <= self.max_age
+    }
+
+    /// Check that this descriptor is both fresh at `now` and enabled, returning
+    /// an [`ActiveDescriptor`] ready for sealing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Expired`] if stale, or [`Error::Policy`] if the seal is revoked.
+    pub fn into_active(self, now: u64) -> Result<ActiveDescriptor> {
+        if !self.fresh_at(now) {
+            return Err(Error::Expired);
+        }
+        if self.seal.state != State::Enabled {
+            return Err(Error::Policy("seal is revoked".into()));
+        }
+        Ok(ActiveDescriptor(self))
+    }
+}
+
+/// A [`VerifiedDescriptor`] additionally proven fresh and [`State::Enabled`].
+#[derive(Debug)]
+pub struct ActiveDescriptor(VerifiedDescriptor);
+
+impl ActiveDescriptor {
+    /// The underlying verified descriptor.
+    #[must_use]
+    pub const fn descriptor(&self) -> &VerifiedDescriptor {
+        &self.0
     }
 }
 
@@ -1649,8 +1745,8 @@ pub struct RecoverySettings {
 /// A crypto error.
 pub fn seal_delivery(to: &ExchangeKey, key: &ExchangeKeyPair) -> Result<Vec<u8>> {
     let (ct, secret) = to.encapsulate()?;
-    let k = delivery_key(secret.as_ref(), to.kid(), &ct)?;
-    let sealed = primitives::seal(k.as_ref(), key.to_jwk()?.as_ref())?;
+    let k = primitives::OneShotKey::try_new(delivery_key(secret.as_ref(), to.kid(), &ct)?)?;
+    let sealed = k.seal(key.to_jwk()?.as_ref())?;
     Ok(KemBox {
         ciphertext: ct.into(),
         sealed: sealed.into(),
@@ -1667,8 +1763,9 @@ pub fn open_delivery(bytes: &[u8], device: &dyn DeviceKey) -> Result<ExchangeKey
     let KemBox { ciphertext, sealed } =
         KemBox::from_bytes(bytes, DELIVERY_MAGIC, "device delivery")?;
     let secret = device.decapsulate(&ciphertext)?;
-    let k = delivery_key(secret.as_ref(), &device.id(), &ciphertext)?;
-    let jwk = primitives::open(k.as_ref(), &sealed).map_err(|_| Error::BadResponse)?;
+    let k =
+        primitives::OneShotKey::try_new(delivery_key(secret.as_ref(), &device.id(), &ciphertext)?)?;
+    let jwk = k.open(&sealed).map_err(|_| Error::BadResponse)?;
     ExchangeKeyPair::from_jwk(jwk.as_ref()).map_err(Into::into)
 }
 
@@ -2183,12 +2280,11 @@ impl SessionToken {
         not_after: u64,
     ) -> Result<Self> {
         let holder = holder.to_owned();
-        let mut sig = DelegatedSig::new(signing, delegation);
-        sig.sign(
-            signing,
-            SESSION_CONTEXT,
-            &Self::signed_part(&seal, &holder, &device, not_after, &sig),
-        )?;
+        let unsigned = DelegatedSig::unsigned(signing, delegation);
+        let signed = Self::signed_part_with(&seal, &holder, &device, not_after, |w| {
+            unsigned.write_signed(w);
+        });
+        let sig = unsigned.sign(signing, SESSION_CONTEXT, &signed)?;
         Ok(Self {
             seal,
             holder,
@@ -2198,6 +2294,22 @@ impl SessionToken {
         })
     }
 
+    fn signed_part_with(
+        seal: &SealId,
+        holder: &str,
+        device: &Thumbprint,
+        not_after: u64,
+        write_sig: impl FnOnce(&mut Writer),
+    ) -> Vec<u8> {
+        let mut w = Writer::new(SESSION_MAGIC);
+        w.fixed(seal.as_bytes())
+            .str(holder)
+            .fixed(device.as_bytes())
+            .u64(not_after);
+        write_sig(&mut w);
+        w.finish()
+    }
+
     fn signed_part(
         seal: &SealId,
         holder: &str,
@@ -2205,13 +2317,9 @@ impl SessionToken {
         not_after: u64,
         sig: &DelegatedSig,
     ) -> Vec<u8> {
-        let mut w = Writer::new(SESSION_MAGIC);
-        w.fixed(seal.as_bytes())
-            .str(holder)
-            .fixed(device.as_bytes())
-            .u64(not_after);
-        sig.write_signed(&mut w);
-        w.finish()
+        Self::signed_part_with(seal, holder, device, not_after, |w| {
+            sig.write_signed(w);
+        })
     }
 
     fn own_signed_part(&self) -> Vec<u8> {
@@ -2355,9 +2463,10 @@ impl SealAnswer {
         response: &RecoveryResponse,
     ) -> Result<Self> {
         let (ciphertext, secret) = device.encapsulate()?;
-        let key = answer_key(secret.as_ref(), &ciphertext, request)?;
+        let key =
+            primitives::OneShotKey::try_new(answer_key(secret.as_ref(), &ciphertext, request)?)?;
         Ok(Self(KemBox {
-            sealed: primitives::seal(key.as_ref(), &response.to_bytes())?.into(),
+            sealed: key.seal(&response.to_bytes())?.into(),
             ciphertext: ciphertext.into(),
         }))
     }
@@ -2373,9 +2482,12 @@ impl SealAnswer {
         request: &EscrowRequest,
     ) -> Result<RecoveryResponse> {
         let secret = device.decapsulate(&self.0.ciphertext)?;
-        let key = answer_key(secret.as_ref(), &self.0.ciphertext, request)?;
-        let plain =
-            primitives::open(key.as_ref(), &self.0.sealed).map_err(|_| Error::BadResponse)?;
+        let key = primitives::OneShotKey::try_new(answer_key(
+            secret.as_ref(),
+            &self.0.ciphertext,
+            request,
+        )?)?;
+        let plain = key.open(&self.0.sealed).map_err(|_| Error::BadResponse)?;
         Ok(RecoveryResponse::from_bytes(plain.as_ref())?)
     }
 
@@ -2549,7 +2661,9 @@ impl SealedFile {
             )?;
             slots.push(Slot {
                 server: realm.server().into(),
-                wrapped: primitives::seal(key.as_ref(), a.as_ref())?.into(),
+                wrapped: primitives::OneShotKey::try_new(SecretBuf::from_slice(key.as_ref()))?
+                    .seal(a.as_ref())?
+                    .into(),
                 binding,
                 escrow_key,
                 commitment,
@@ -2557,13 +2671,14 @@ impl SealedFile {
         }
         let (devices, b) = device_slots(seal, &committed)?;
         let hash = strongest(slots.iter().map(|s| s.escrow_key.alg()));
-        let dek = data_key(hash, a.as_ref(), b.as_ref(), &committed)?;
+        let dek =
+            primitives::OneShotKey::try_new(data_key(hash, a.as_ref(), b.as_ref(), &committed)?)?;
         Ok(Self {
             principal,
             seal: seal.id,
             servers: slots,
             devices,
-            ciphertext: primitives::seal(dek.as_ref(), contents)?.into(),
+            ciphertext: dek.seal(contents)?.into(),
         })
     }
 
@@ -2667,12 +2782,17 @@ impl SealedFile {
             let Ok(key) = pending.finish(&response) else {
                 continue;
             };
-            let a =
-                primitives::open(key.as_ref(), &slot.wrapped).map_err(|_| Error::BadResponse)?;
+            let a = primitives::OneShotKey::try_new(SecretBuf::from_slice(key.as_ref()))?
+                .open(&slot.wrapped)
+                .map_err(|_| Error::BadResponse)?;
             let hash = strongest(self.servers.iter().map(|s| s.escrow_key.alg()));
-            let dek = data_key(hash, a.as_ref(), b.as_ref(), &committed)?;
-            return primitives::open(dek.as_ref(), &self.ciphertext)
-                .map_err(|_| Error::BadResponse);
+            let dek = primitives::OneShotKey::try_new(data_key(
+                hash,
+                a.as_ref(),
+                b.as_ref(),
+                &committed,
+            )?)?;
+            return dek.open(&self.ciphertext).map_err(|_| Error::BadResponse);
         }
         Err(Error::Refused)
     }
@@ -2696,7 +2816,8 @@ impl SealedFile {
         for d in &self.devices {
             d.write(&mut w);
         }
-        w.bytes(&self.ciphertext).finish()
+        w.bytes(&self.ciphertext);
+        w.finish()
     }
 
     /// Decode.
@@ -2919,7 +3040,15 @@ mod tests {
         let only_87 = CryptoPolicy::default().with_signature_algs(&[SignatureAlg::MlDsa87]);
         let seal = seal_with(Vec::new());
 
-        let d = Descriptor::sign(&signer, &delegation, "EXAMPLE.TEST", &seal, NOW, 60).unwrap();
+        let d = Descriptor::sign(
+            &signer,
+            &delegation,
+            "EXAMPLE.TEST",
+            &seal.to_public(),
+            NOW,
+            60,
+        )
+        .unwrap();
         d.verify("EXAMPLE.TEST", &anchors, &CryptoPolicy::default())
             .unwrap();
         assert!(matches!(

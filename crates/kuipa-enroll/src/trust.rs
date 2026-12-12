@@ -316,8 +316,8 @@ impl TrustRequest {
     /// Encode.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(REQUEST_MAGIC)
-            .u8(1)
+        let mut w = Writer::new(REQUEST_MAGIC);
+        w.u8(1)
             .u8(self.alg.id())
             .fixed(self.kid.as_bytes())
             .str(&self.realm)
@@ -325,8 +325,8 @@ impl TrustRequest {
             .u8(self.direction as u8)
             .bytes(&self.ciphertext)
             .bytes(&self.ephemeral_key)
-            .bytes(&self.sealed)
-            .finish()
+            .bytes(&self.sealed);
+        w.finish()
     }
 
     /// Decode.
@@ -365,22 +365,22 @@ impl TrustRequest {
     /// `T`; `signer` is the asked realm's server signing key.
     pub(crate) fn transcript(&self, signer: &Thumbprint) -> Result<Vec<u8>> {
         let hash = self.alg.hash();
-        let fields = Writer::new(*b"IPTT")
-            .u8(self.alg.id())
+        let mut w = Writer::new(*b"IPTT");
+        w.u8(self.alg.id())
             .fixed(self.kid.as_bytes())
             .fixed(signer.as_bytes())
             .str(&self.realm)
             .str(&self.initiator)
             .u8(self.direction as u8)
             .fixed(&primitives::digest(hash, &[&self.ciphertext])?)
-            .fixed(&primitives::digest(hash, &[&self.ephemeral_key])?)
-            .finish();
+            .fixed(&primitives::digest(hash, &[&self.ephemeral_key])?);
+        let fields = w.finish();
         Ok(primitives::digest(hash, &[&fields])?)
     }
 
     pub(crate) fn open(&self, ss: &[u8], t: &[u8]) -> Result<TrustBody> {
-        let k = DOMAIN.derive_key(self.alg.hash(), &[ss], "req", &[t])?;
-        let plain = primitives::open(k.as_ref(), &self.sealed).map_err(|_| Error::Refused)?;
+        let k = DOMAIN.derive_one_shot_key(self.alg.hash(), &[ss], "req", &[t])?;
+        let plain = k.open(&self.sealed).map_err(|_| Error::Refused)?;
         let mut r = Reader::new(plain.as_ref(), BODY_MAGIC, "trust request body")?;
         let body = TrustBody {
             secret: SecretBuf::from_slice(r.bytes()?),
@@ -410,7 +410,9 @@ impl TrustRequest {
         put_realm(&mut w, own)?;
         w.fixed(&domain_level.to_be_bytes());
         let response = TrustResponse {
-            sealed: primitives::seal(k.as_ref(), &w.finish())?.into(),
+            sealed: primitives::OneShotKey::try_new(k)?
+                .seal(&w.finish())?
+                .into(),
             ciphertext: ct_e.into(),
         };
         Ok((response, secret))
@@ -454,11 +456,9 @@ impl TrustResponse {
     /// Encode.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(RESPONSE_MAGIC)
-            .u8(1)
-            .bytes(&self.ciphertext)
-            .bytes(&self.sealed)
-            .finish()
+        let mut w = Writer::new(RESPONSE_MAGIC);
+        w.u8(1).bytes(&self.ciphertext).bytes(&self.sealed);
+        w.finish()
     }
 
     /// Decode.
@@ -552,8 +552,8 @@ pub fn request(
         .bytes(&signature)
         .fixed(&domain_level.to_be_bytes());
     let body = SecretBuf::new(w.finish());
-    let k = DOMAIN.derive_key(key.alg().hash(), &[ss.as_ref()], "req", &[&t])?;
-    request.sealed = primitives::seal(k.as_ref(), body.as_ref())?.into();
+    let k = DOMAIN.derive_one_shot_key(key.alg().hash(), &[ss.as_ref()], "req", &[&t])?;
+    request.sealed = k.seal(body.as_ref())?.into();
     let pending = PendingTrust {
         alg: key.alg(),
         ss,
@@ -595,8 +595,9 @@ impl PendingTrust {
             &self.t,
             &response.ciphertext,
         )?;
-        let plain =
-            primitives::open(k.as_ref(), &response.sealed).map_err(|_| Error::BadResponse)?;
+        let plain = primitives::OneShotKey::try_new(k)?
+            .open(&response.sealed)
+            .map_err(|_| Error::BadResponse)?;
         let mut r = Reader::new(plain.as_ref(), PAYLOAD_MAGIC, "trust response payload")?;
         let partner = get_realm(&mut r)?;
         let domain_level = u32::from_be_bytes(r.fixed()?);
@@ -852,8 +853,13 @@ mod tests {
         let k = DOMAIN
             .derive_key(missing.alg().hash(), &[ss.as_ref()], "req", &[&t])
             .unwrap();
-        let plain = primitives::open(k.as_ref(), &missing.sealed).unwrap();
-        missing.sealed = primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4])
+        let plain = primitives::OneShotKey::try_new(SecretBuf::from_slice(k.as_ref()))
+            .unwrap()
+            .open(&missing.sealed)
+            .unwrap();
+        missing.sealed = primitives::OneShotKey::try_new(k)
+            .unwrap()
+            .seal(&plain.as_ref()[..plain.as_ref().len() - 4])
             .unwrap()
             .into();
         assert!(b.server.establish_trust(&missing, &dir).is_err());
@@ -896,11 +902,15 @@ mod tests {
                     &response.ciphertext,
                 )
                 .unwrap();
-                let plain = primitives::open(k.as_ref(), &response.sealed).unwrap();
-                response.sealed =
-                    primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4])
-                        .unwrap()
-                        .into();
+                let plain = primitives::OneShotKey::try_new(SecretBuf::from_slice(k.as_ref()))
+                    .unwrap()
+                    .open(&response.sealed)
+                    .unwrap();
+                response.sealed = primitives::OneShotKey::try_new(k)
+                    .unwrap()
+                    .seal(&plain.as_ref()[..plain.as_ref().len() - 4])
+                    .unwrap()
+                    .into();
             }
             assert!(pending.finish(&response).is_err());
         }

@@ -216,8 +216,8 @@ impl Request {
         }
         w.bytes(&self.ciphertext)
             .bytes(&self.ephemeral_key)
-            .bytes(&self.sealed)
-            .finish()
+            .bytes(&self.sealed);
+        w.finish()
     }
 
     /// Decode a request sent to the endpoint of `op`.
@@ -282,8 +282,8 @@ impl Request {
     }
 
     pub(crate) fn open_body(&self, ss: &[u8], t: &[u8]) -> Result<RequestBody> {
-        let k = DOMAIN.derive_key(self.alg.hash(), &[ss], "req", &[t])?;
-        let plain = primitives::open(k.as_ref(), &self.sealed).map_err(|_| Error::Refused)?;
+        let k = DOMAIN.derive_one_shot_key(self.alg.hash(), &[ss], "req", &[t])?;
+        let plain = k.open(&self.sealed).map_err(|_| Error::Refused)?;
         RequestBody::from_bytes(plain.as_ref(), self.auth_type)
     }
 
@@ -300,9 +300,16 @@ impl Request {
         // Importing runs the FIPS 203 encapsulation-key check.
         let ephemeral = ExchangeKey::from_bytes(self.alg, &self.ephemeral_key)?;
         let (ct_e, ss_e) = ephemeral.encapsulate()?;
-        let k = response_key(self.alg, ss, ss_e.as_ref(), kb, t, &ct_e)?;
+        let k = primitives::OneShotKey::try_new(response_key(
+            self.alg,
+            ss,
+            ss_e.as_ref(),
+            kb,
+            t,
+            &ct_e,
+        )?)?;
         Ok(Response {
-            sealed: primitives::seal(k.as_ref(), payload)?.into(),
+            sealed: k.seal(payload)?.into(),
             ciphertext: ct_e.into(),
         })
     }
@@ -460,10 +467,9 @@ impl Response {
     /// Encode.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(RESPONSE_MAGIC)
-            .bytes(&self.ciphertext)
-            .bytes(&self.sealed)
-            .finish()
+        let mut w = Writer::new(RESPONSE_MAGIC);
+        w.bytes(&self.ciphertext).bytes(&self.sealed);
+        w.finish()
     }
 
     /// Decode.
@@ -592,13 +598,13 @@ impl Prepared {
             extra: extra.to_vec(),
         }
         .to_bytes(self.request.auth_type)?;
-        let k = DOMAIN.derive_key(
+        let k = DOMAIN.derive_one_shot_key(
             self.request.alg.hash(),
             &[self.ss.as_ref()],
             "req",
             &[&self.transcript],
         )?;
-        self.request.sealed = primitives::seal(k.as_ref(), body.as_ref())?.into();
+        self.request.sealed = k.seal(body.as_ref())?.into();
         let pending = PendingJoin {
             op: self.request.op,
             alg: self.request.alg,
@@ -649,15 +655,15 @@ impl PendingJoin {
             return Err(Error::BadResponse);
         }
         let ss_e = self.ephemeral.decapsulate(&response.ciphertext)?;
-        let k = response_key(
+        let k = primitives::OneShotKey::try_new(response_key(
             self.alg,
             self.ss.as_ref(),
             ss_e.as_ref(),
             self.kerberos.as_ref(),
             &self.transcript,
             &response.ciphertext,
-        )?;
-        primitives::open(k.as_ref(), &response.sealed).map_err(|_| Error::BadResponse)
+        )?)?;
+        k.open(&response.sealed).map_err(|_| Error::BadResponse)
     }
 
     /// [`open`](Self::open), after checking `realm` is the server this was sent to.

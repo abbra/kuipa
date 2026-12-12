@@ -14,7 +14,7 @@ use kuipa_perf::{CaKind, HOST, Profile, REALM, SplitMix64, certs, chain};
 use native_ossl::util::SecretBuf;
 use native_ossl::x509::X509;
 use std::hint::black_box;
-use tang_pqc::primitives::{digest, open, seal, sha256};
+use tang_pqc::primitives::{digest, open_with, seal_with, sha256};
 use tang_pqc::{ExchangeKeyPair, KemAlg, Policy, SignatureAlg, SigningKey};
 
 fn profile() -> Profile {
@@ -182,18 +182,19 @@ fn symmetric(c: &mut Criterion) {
     let mut rng = SplitMix64::new(0xcafe);
     let key = rng.bytes(32);
     let plaintext = rng.bytes(1024);
-    let sealed = seal(&key, &plaintext).expect("seal");
+    let nonce = [0u8; 12];
+    let sealed = seal_with(&key, &nonce, None, &plaintext).expect("seal");
     let big = rng.bytes(8192);
-    let sealed_big = seal(&key, &big).expect("seal");
+    let sealed_big = seal_with(&key, &nonce, None, &big).expect("seal");
     let ephemeral = rng.bytes(KemAlg::MlKem768.encapsulation_key_len());
 
     let mut g = c.benchmark_group("aead/1KiB");
     g.throughput(Throughput::Bytes(plaintext.len() as u64));
     g.bench_function("seal", |b| {
-        b.iter(|| seal(black_box(&key), black_box(&plaintext)).expect("seal"));
+        b.iter(|| seal_with(black_box(&key), &nonce, None, black_box(&plaintext)).expect("seal"));
     });
     g.bench_function("open", |b| {
-        b.iter(|| open(black_box(&key), black_box(&sealed)).expect("open"));
+        b.iter(|| open_with(black_box(&key), &nonce, None, black_box(&sealed)).expect("open"));
     });
     g.finish();
 
@@ -201,10 +202,10 @@ fn symmetric(c: &mut Criterion) {
     let mut g = c.benchmark_group("aead/8KiB");
     g.throughput(Throughput::Bytes(big.len() as u64));
     g.bench_function("seal", |b| {
-        b.iter(|| seal(black_box(&key), black_box(&big)).expect("seal"));
+        b.iter(|| seal_with(black_box(&key), &nonce, None, black_box(&big)).expect("seal"));
     });
     g.bench_function("open", |b| {
-        b.iter(|| open(black_box(&key), black_box(&sealed_big)).expect("open"));
+        b.iter(|| open_with(black_box(&key), &nonce, None, black_box(&sealed_big)).expect("open"));
     });
     g.finish();
 

@@ -13,7 +13,7 @@ use tang_pqc::wire::Writer;
 use tang_pqc::{Policy, VerifyingKey};
 use tang_pqc::{SignedAdvertisement, Thumbprint};
 
-use crate::bundle::{Bundle, Recipient, StageParams};
+use crate::bundle::{Bundle, StageParams, StageTarget};
 use crate::delegation::{Delegation, HeadPin, SignedVouch};
 use crate::epoch::{MAX_EPOCH_FETCH, SignedEpoch};
 use crate::error::Error;
@@ -1286,7 +1286,7 @@ impl EnrollServer {
         &self,
         request: &EscrowRequest,
         device: Option<&crate::seal::Device>,
-        opened: &tang_pqc::OpenedRequest<'_>,
+        opened: &tang_pqc::OpenedRequest<'_, tang_pqc::CommitmentVerified>,
     ) -> Result<Option<Receipt>, Refusal> {
         // The release is logged by the escrow binding: the KEM suite's
         // hash, as the log's own is the signer's.
@@ -1764,7 +1764,10 @@ impl EnrollServer {
         let params = StageParams::from_bytes(&body.extra)?;
         let staged = Staged {
             not_after: params.not_after,
-            recipient: params.recipient.as_ref().map(|k| *k.kid()),
+            recipient: match &params.target {
+                StageTarget::MachineKey(k) => Some(*k.kid()),
+                StageTarget::Secret | StageTarget::SignedOnly => None,
+            },
         };
         let (keytab, binding) = directory.stage_with_gss(
             request.fqdn(),
@@ -1774,11 +1777,7 @@ impl EnrollServer {
             &staged,
         )?;
         let enrollment = self.enrollment(keytab, directory)?;
-        let recipient = match (params.mode, &params.recipient) {
-            (crate::bundle::Mode::MachineKey, Some(k)) => Recipient::MachineKey(k),
-            (crate::bundle::Mode::Secret, _) => Recipient::Secret,
-            _ => Recipient::SignedOnly,
-        };
+        let recipient = params.target.as_recipient();
         let now = tang_pqc::now();
         let (bundle, secret) = Bundle::create(
             &self.keys,
@@ -2149,11 +2148,7 @@ impl EnrollServer {
             .iter()
             .map(|v| {
                 let max_age = limits_for(&v.owner, directory)?.descriptor_age;
-                let mut public = v.clone();
-                for k in &mut public.session_keys {
-                    k.slots.clear();
-                }
-                public.bindings.clear();
+                let public = v.to_public();
                 Ok(Descriptor::sign(
                     &self.keys.signing,
                     &delegation,
@@ -3517,8 +3512,7 @@ impl EnrollServer {
         }
         let opened = recovery
             .open(key, escrow::DOMAIN)
-            .map_err(|_| Refusal::because("request does not open"))?;
-        opened
+            .map_err(|_| Refusal::because("request does not open"))?
             .verify_commitment(
                 &escrow::commitment_data(request.principal(), request.seal()),
                 request.commitment(),
@@ -3630,7 +3624,7 @@ impl EnrollServer {
     fn recover_seal(
         &self,
         request: &EscrowRequest,
-        opened: tang_pqc::OpenedRequest<'_>,
+        opened: tang_pqc::OpenedRequest<'_, tang_pqc::CommitmentVerified>,
         directory: &dyn Directory,
         admit: &dyn Fn(&Principal) -> bool,
     ) -> Result<Recovered, Refusal> {
