@@ -57,7 +57,6 @@ pub fn check_domain_level(level: u32) -> Result<()> {
     Ok(())
 }
 
-
 /// Trust direction from the local realm's perspective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -827,7 +826,15 @@ mod tests {
         dir.add_trust_invitation(&hash, now() + 3600).unwrap();
         let adv = verified(&b, &anchor);
         let make_request = |level| {
-            request(&adv, &inv, &a.server.as_partner(), &a.server.delegation(), &a.signing, level).unwrap()
+            request(
+                &adv,
+                &inv,
+                &a.server.as_partner(),
+                &a.server.delegation(),
+                &a.signing,
+                level,
+            )
+            .unwrap()
         };
         let (old, _) = make_request(1);
         assert!(b.server.establish_trust(&old, &dir).is_err());
@@ -839,10 +846,16 @@ mod tests {
         let mut missing = req.clone();
         let key = b.server.keys().trust_key(missing.kid()).unwrap();
         let ss = key.decapsulate(missing.ciphertext()).unwrap();
-        let t = missing.transcript(b.server.keys().signing.public().thumbprint()).unwrap();
-        let k = DOMAIN.derive_key(missing.alg().hash(), &[ss.as_ref()], "req", &[&t]).unwrap();
+        let t = missing
+            .transcript(b.server.keys().signing.public().thumbprint())
+            .unwrap();
+        let k = DOMAIN
+            .derive_key(missing.alg().hash(), &[ss.as_ref()], "req", &[&t])
+            .unwrap();
         let plain = primitives::open(k.as_ref(), &missing.sealed).unwrap();
-        missing.sealed = primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4]).unwrap().into();
+        missing.sealed = primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4])
+            .unwrap()
+            .into();
         assert!(b.server.establish_trust(&missing, &dir).is_err());
         assert!(dir.recorded.lock().unwrap().is_empty());
         assert!(dir.invitations.lock().unwrap().contains_key(&hash));
@@ -856,16 +869,38 @@ mod tests {
         let inv = Invitation::new("B.TEST", anchor).unwrap();
         let adv = verified(&b, &anchor);
         for level in [1, 2] {
-            let (req, pending) = request(&adv, &inv, &a.server.as_partner(), &a.server.delegation(), &a.signing, 2).unwrap();
+            let (req, pending) = request(
+                &adv,
+                &inv,
+                &a.server.as_partner(),
+                &a.server.delegation(),
+                &a.signing,
+                2,
+            )
+            .unwrap();
             let key = b.server.keys().trust_key(req.kid()).unwrap();
             let ss = key.decapsulate(req.ciphertext()).unwrap();
-            let t = req.transcript(b.server.keys().signing.public().thumbprint()).unwrap();
-            let (mut response, _) = req.respond(ss.as_ref(), &t, level, &b.server.as_partner()).unwrap();
+            let t = req
+                .transcript(b.server.keys().signing.public().thumbprint())
+                .unwrap();
+            let (mut response, _) = req
+                .respond(ss.as_ref(), &t, level, &b.server.as_partner())
+                .unwrap();
             if level == 2 {
                 let ss_e = pending.ephemeral.decapsulate(&response.ciphertext).unwrap();
-                let (k, _) = response_keys(pending.alg, pending.ss.as_ref(), ss_e.as_ref(), &pending.t, &response.ciphertext).unwrap();
+                let (k, _) = response_keys(
+                    pending.alg,
+                    pending.ss.as_ref(),
+                    ss_e.as_ref(),
+                    &pending.t,
+                    &response.ciphertext,
+                )
+                .unwrap();
                 let plain = primitives::open(k.as_ref(), &response.sealed).unwrap();
-                response.sealed = primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4]).unwrap().into();
+                response.sealed =
+                    primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4])
+                        .unwrap()
+                        .into();
             }
             assert!(pending.finish(&response).is_err());
         }
