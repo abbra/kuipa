@@ -9,7 +9,7 @@
 //! ES384, EdDSA, RS256, and ML-DSA-44/65/87 when it is built with ML-DSA.
 //!
 //! ```rust,no_run
-//! use kuipa_fido2::{AssertionRequest, Device};
+//! use kuipa_fido2::{AssertionRequest, Device, UserVerification};
 //!
 //! for info in kuipa_fido2::devices()? {
 //!     let dev = Device::open(&info.path)?;
@@ -18,10 +18,8 @@
 //!             rp_id: "example.test",
 //!             client_data_hash: &[0; 32],
 //!             allow: &[],
-//!             user_verification: true,
-//!             hmac_salt: None,
 //!         },
-//!         Some("1234"),
+//!         UserVerification::Pin("1234"),
 //!     )?;
 //!     println!("{} bytes of signature", a.signature.len());
 //! }
@@ -29,26 +27,74 @@
 //! ```
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uchar};
+use std::ptr::NonNull;
 use std::sync::Once;
 
 use native_ossl::util::SecretBuf;
 
+/// COSE algorithm identifiers supported by libfido2.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoseAlg {
+    /// ECDSA with P-256 and SHA-256.
+    Es256 = -7,
+    /// Ed25519.
+    EdDsa = -8,
+    /// ECDSA with P-384 and SHA-384.
+    Es384 = -35,
+    /// ML-DSA-44 (FIPS 204).
+    MlDsa44 = -48,
+    /// ML-DSA-65 (FIPS 204).
+    MlDsa65 = -49,
+    /// ML-DSA-87 (FIPS 204).
+    MlDsa87 = -50,
+    /// RSASSA-PKCS1-v1_5 with SHA-256.
+    Rs256 = -257,
+}
+
+impl CoseAlg {
+    /// The COSE integer identifier.
+    #[must_use]
+    pub const fn id(self) -> i32 {
+        self as i32
+    }
+}
+
+impl TryFrom<i32> for CoseAlg {
+    type Error = Error;
+
+    fn try_from(value: i32) -> Result<Self> {
+        match value {
+            -7 => Ok(Self::Es256),
+            -8 => Ok(Self::EdDsa),
+            -35 => Ok(Self::Es384),
+            -48 => Ok(Self::MlDsa44),
+            -49 => Ok(Self::MlDsa65),
+            -50 => Ok(Self::MlDsa87),
+            -257 => Ok(Self::Rs256),
+            _ => Err(Error::Missing("a known COSE algorithm")),
+        }
+    }
+}
+
 /// COSE algorithm identifiers, as `fido/param.h` names them.
 pub mod cose {
+    use super::CoseAlg;
+
     /// ECDSA with P-256 and SHA-256.
-    pub const ES256: i32 = -7;
+    pub const ES256: CoseAlg = CoseAlg::Es256;
     /// Ed25519.
-    pub const EDDSA: i32 = -8;
+    pub const EDDSA: CoseAlg = CoseAlg::EdDsa;
     /// ECDSA with P-384 and SHA-384.
-    pub const ES384: i32 = -35;
+    pub const ES384: CoseAlg = CoseAlg::Es384;
     /// ML-DSA-44 (FIPS 204).
-    pub const MLDSA44: i32 = -48;
+    pub const MLDSA44: CoseAlg = CoseAlg::MlDsa44;
     /// ML-DSA-65 (FIPS 204).
-    pub const MLDSA65: i32 = -49;
+    pub const MLDSA65: CoseAlg = CoseAlg::MlDsa65;
     /// ML-DSA-87 (FIPS 204).
-    pub const MLDSA87: i32 = -50;
+    pub const MLDSA87: CoseAlg = CoseAlg::MlDsa87;
     /// RSASSA-PKCS1-v1_5 with SHA-256.
-    pub const RS256: i32 = -257;
+    pub const RS256: CoseAlg = CoseAlg::Rs256;
 }
 
 #[allow(non_camel_case_types)]
@@ -327,6 +373,17 @@ pub fn devices() -> Result<Vec<DeviceInfo>> {
     result
 }
 
+/// How the authenticator verifies the user during an assertion.
+#[derive(Clone, Copy, Debug)]
+pub enum UserVerification<'a> {
+    /// Do not request user verification.
+    Discouraged,
+    /// Request the authenticator's built-in user verification (e.g. biometric).
+    Required,
+    /// Verify the user with the given CTAP2 PIN.
+    Pin(&'a str),
+}
+
 /// What to ask an authenticator to sign.
 #[derive(Clone, Copy, Debug)]
 pub struct AssertionRequest<'a> {
@@ -336,10 +393,6 @@ pub struct AssertionRequest<'a> {
     pub client_data_hash: &'a [u8; 32],
     /// The credentials allowed to answer; empty for discoverable ones.
     pub allow: &'a [Vec<u8>],
-    /// Require user verification (a PIN, or built-in verification).
-    pub user_verification: bool,
-    /// Ask for the `hmac-secret` output for this salt.
-    pub hmac_salt: Option<&'a [u8; 32]>,
 }
 
 /// An authenticator's assertion.
@@ -350,8 +403,6 @@ pub struct Assertion {
     pub authenticator_data: Vec<u8>,
     /// The signature over `authenticator_data ‖ client_data_hash`.
     pub signature: Vec<u8>,
-    /// The `hmac-secret` output, when a salt was given.
-    pub hmac_secret: Option<SecretBuf>,
 }
 
 impl std::fmt::Debug for Assertion {
@@ -374,7 +425,7 @@ pub struct CredentialRequest<'a> {
     /// The user's name.
     pub user_name: &'a str,
     /// COSE algorithms to try, in order ([`cose`]).
-    pub algorithms: &'a [i32],
+    pub algorithms: &'a [CoseAlg],
     /// Enable the `hmac-secret` extension.
     pub hmac_secret: bool,
 }
@@ -385,12 +436,12 @@ pub struct Credential {
     /// Its ID.
     pub id: Vec<u8>,
     /// Its COSE algorithm.
-    pub alg: i32,
+    pub alg: CoseAlg,
 }
 
 /// An open authenticator.
 pub struct Device {
-    dev: *mut ffi::fido_dev_t,
+    dev: NonNull<ffi::fido_dev_t>,
 }
 
 impl Device {
@@ -403,23 +454,55 @@ impl Device {
         init();
         let path = CString::new(path)?;
         // Freed in Drop (or below on failure).
-        let mut dev = ffi::fido_dev_new();
-        if dev.is_null() {
+        let mut raw = ffi::fido_dev_new();
+        let Some(dev) = NonNull::new(raw) else {
             return Err(Error::Missing("a device handle"));
-        }
+        };
         // SAFETY: `dev` is a fresh handle, `path` a C string.
         if let Err(e) = check("open the FIDO2 device", unsafe {
-            ffi::fido_dev_open(dev, path.as_ptr())
+            ffi::fido_dev_open(dev.as_ptr(), path.as_ptr())
         }) {
             // SAFETY: allocated above, never opened.
-            unsafe { ffi::fido_dev_free(&raw mut dev) };
+            unsafe { ffi::fido_dev_free(&raw mut raw) };
             return Err(e);
         }
         Ok(Self { dev })
     }
 
+    fn run_assertion(
+        &self,
+        req: &AssertionRequest<'_>,
+        uv: UserVerification<'_>,
+        hmac_salt: Option<&[u8; 32]>,
+    ) -> Result<CompletedAssert> {
+        let rp = CString::new(req.rp_id)?;
+        let (ask_uv, pin) = match uv {
+            UserVerification::Discouraged => (false, None),
+            UserVerification::Required => (true, None),
+            UserVerification::Pin(p) => (false, Some(CString::new(p)?)),
+        };
+        let assert = Handle::assertion()?;
+        assert.set_rp(&rp)?;
+        assert.set_challenge(req.client_data_hash)?;
+        for id in req.allow {
+            assert.allow(id)?;
+        }
+        assert.set_uv(ask_uv)?;
+        if let Some(salt) = hmac_salt {
+            assert.set_hmac_salt(salt)?;
+        }
+        // SAFETY: both handles are live; `pin` is null or a C string.
+        check("get an assertion", unsafe {
+            ffi::fido_dev_get_assert(self.dev.as_ptr(), assert.as_ptr(), pin_ptr(pin.as_ref()))
+        })?;
+        // SAFETY: the handle is live.
+        if unsafe { ffi::fido_assert_count(assert.as_ptr()) } == 0 {
+            return Err(Error::Missing("an assertion"));
+        }
+        Ok(CompletedAssert(assert))
+    }
+
     /// Get an assertion (`authenticatorGetAssertion`): waits for a touch.
-    /// With `pin`, the PIN verifies the user.
     ///
     /// # Errors
     ///
@@ -429,62 +512,33 @@ impl Device {
     pub fn get_assertion(
         &self,
         req: &AssertionRequest<'_>,
-        pin: Option<&str>,
+        uv: UserVerification<'_>,
     ) -> Result<Assertion> {
-        let rp = CString::new(req.rp_id)?;
-        let pin = pin.map(CString::new).transpose()?;
-        let assert = Handle::assertion()?;
-        assert.set_rp(&rp)?;
-        assert.set_challenge(req.client_data_hash)?;
-        for id in req.allow {
-            assert.allow(id)?;
-        }
-        // A PIN verifies the user itself; without one, ask for the
-        // authenticator's own verification.
-        let uv = req.user_verification && pin.is_none();
-        assert.set_uv(uv)?;
-        if let Some(salt) = req.hmac_salt {
-            assert.set_hmac_salt(salt)?;
-        }
-        // SAFETY: both handles are live; `pin` is null or a C string.
-        check("get an assertion", unsafe {
-            ffi::fido_dev_get_assert(self.dev, assert.ptr, pin_ptr(pin.as_ref()))
-        })?;
-        // SAFETY: the handle is live.
-        if unsafe { ffi::fido_assert_count(assert.ptr) } == 0 {
-            return Err(Error::Missing("an assertion"));
-        }
-        let hmac_secret = if req.hmac_salt.is_some() {
-            let secret = assert
-                .field(
-                    ffi::fido_assert_hmac_secret_ptr,
-                    ffi::fido_assert_hmac_secret_len,
-                )
-                .ok_or(Error::Missing("the hmac-secret output"))?;
-            Some(SecretBuf::new(secret))
-        } else {
-            None
-        };
-        Ok(Assertion {
-            // A single allowed credential may be left out of the answer.
-            credential_id: assert
-                .field(ffi::fido_assert_id_ptr, ffi::fido_assert_id_len)
-                .or_else(|| match req.allow {
-                    [only] => Some(only.clone()),
-                    _ => None,
-                })
-                .ok_or(Error::Missing("the credential ID"))?,
-            authenticator_data: assert
-                .field(
-                    ffi::fido_assert_authdata_raw_ptr,
-                    ffi::fido_assert_authdata_raw_len,
-                )
-                .ok_or(Error::Missing("the authenticator data"))?,
-            signature: assert
-                .field(ffi::fido_assert_sig_ptr, ffi::fido_assert_sig_len)
-                .ok_or(Error::Missing("the signature"))?,
-            hmac_secret,
-        })
+        let completed = self.run_assertion(req, uv, None)?;
+        completed.into_assertion(req.allow)
+    }
+
+    /// Get an assertion together with the `hmac-secret` output for `salt`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`get_assertion`](Self::get_assertion), or [`Error::Missing`] if
+    /// the authenticator returned no `hmac-secret` output.
+    pub fn get_assertion_hmac(
+        &self,
+        req: &AssertionRequest<'_>,
+        salt: &[u8; 32],
+        uv: UserVerification<'_>,
+    ) -> Result<(Assertion, SecretBuf)> {
+        let completed = self.run_assertion(req, uv, Some(salt))?;
+        let secret = completed
+            .field(
+                ffi::fido_assert_hmac_secret_ptr,
+                ffi::fido_assert_hmac_secret_len,
+            )
+            .ok_or(Error::Missing("the hmac-secret output"))?;
+        let assertion = completed.into_assertion(req.allow)?;
+        Ok((assertion, SecretBuf::new(secret)))
     }
 
     /// Make a credential (`authenticatorMakeCredential`), trying
@@ -513,11 +567,11 @@ impl Device {
                 cred.set_up(&rp, &rp_name, &user, req, &cdh)?;
                 // SAFETY: both handles are live; `pin` is null or a C string.
                 check("make a credential", unsafe {
-                    ffi::fido_dev_make_cred(self.dev, cred.ptr, pin_ptr(pin.as_ref()))
+                    ffi::fido_dev_make_cred(self.dev.as_ptr(), cred.as_ptr(), pin_ptr(pin.as_ref()))
                 })
             });
             match made {
-                Ok(()) => return cred.made(),
+                Ok(()) => return CompletedCred(cred).made(),
                 // An algorithm this libfido2 or this authenticator lacks:
                 // the next one.  Nothing was asked of the user yet.
                 Err(e)
@@ -537,10 +591,11 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        let mut raw = self.dev.as_ptr();
         // SAFETY: opened in `open`, closed and freed once.
         unsafe {
-            ffi::fido_dev_close(self.dev);
-            ffi::fido_dev_free(&raw mut self.dev);
+            ffi::fido_dev_close(raw);
+            ffi::fido_dev_free(&raw mut raw);
         }
     }
 }
@@ -552,7 +607,7 @@ unsafe impl Send for Device {}
 /// An owned libfido2 assertion or credential, freed on drop (libfido2 wipes
 /// secrets such as the hmac-secret output on free).
 struct Handle<T> {
-    ptr: *mut T,
+    ptr: NonNull<T>,
     free: unsafe extern "C" fn(*mut *mut T),
 }
 
@@ -562,19 +617,60 @@ impl<T> Handle<T> {
         free: unsafe extern "C" fn(*mut *mut T),
         what: &'static str,
     ) -> Result<Self> {
-        let ptr = alloc();
-        if ptr.is_null() {
-            Err(Error::Missing(what))
-        } else {
-            Ok(Self { ptr, free })
-        }
+        let Some(ptr) = NonNull::new(alloc()) else {
+            return Err(Error::Missing(what));
+        };
+        Ok(Self { ptr, free })
+    }
+
+    const fn as_ptr(&self) -> *mut T {
+        self.ptr.as_ptr()
     }
 }
 
 impl<T> Drop for Handle<T> {
     fn drop(&mut self) {
+        let mut raw = self.ptr.as_ptr();
         // SAFETY: allocated in `new`, freed once.
-        unsafe { (self.free)(&raw mut self.ptr) };
+        unsafe { (self.free)(&raw mut raw) };
+    }
+}
+
+/// An assertion handle populated by `fido_dev_get_assert` with at least one
+/// assertion (`fido_assert_count > 0`).
+struct CompletedAssert(Handle<ffi::fido_assert_t>);
+
+impl CompletedAssert {
+    fn field(
+        &self,
+        ptr: unsafe extern "C" fn(*const ffi::fido_assert_t, usize) -> *const c_uchar,
+        len: unsafe extern "C" fn(*const ffi::fido_assert_t, usize) -> usize,
+    ) -> Option<Vec<u8>> {
+        // SAFETY: constructed only after `fido_dev_get_assert` succeeded and
+        // `fido_assert_count > 0`; libfido2 owns the bytes.
+        unsafe { copy_out(ptr(self.0.as_ptr(), 0), len(self.0.as_ptr(), 0)) }
+    }
+
+    fn into_assertion(self, allow: &[Vec<u8>]) -> Result<Assertion> {
+        Ok(Assertion {
+            // A single allowed credential may be left out of the answer.
+            credential_id: self
+                .field(ffi::fido_assert_id_ptr, ffi::fido_assert_id_len)
+                .or_else(|| match allow {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                })
+                .ok_or(Error::Missing("the credential ID"))?,
+            authenticator_data: self
+                .field(
+                    ffi::fido_assert_authdata_raw_ptr,
+                    ffi::fido_assert_authdata_raw_len,
+                )
+                .ok_or(Error::Missing("the authenticator data"))?,
+            signature: self
+                .field(ffi::fido_assert_sig_ptr, ffi::fido_assert_sig_len)
+                .ok_or(Error::Missing("the signature"))?,
+        })
     }
 }
 
@@ -590,21 +686,21 @@ impl Handle<ffi::fido_assert_t> {
     fn set_rp(&self, rp: &CStr) -> Result<()> {
         // SAFETY: a live handle; libfido2 copies the string.
         check("set the relying party", unsafe {
-            ffi::fido_assert_set_rp(self.ptr, rp.as_ptr())
+            ffi::fido_assert_set_rp(self.as_ptr(), rp.as_ptr())
         })
     }
 
     fn set_challenge(&self, hash: &[u8; 32]) -> Result<()> {
         // SAFETY: a live handle; libfido2 copies the 32 bytes.
         check("set the challenge", unsafe {
-            ffi::fido_assert_set_clientdata_hash(self.ptr, hash.as_ptr(), hash.len())
+            ffi::fido_assert_set_clientdata_hash(self.as_ptr(), hash.as_ptr(), hash.len())
         })
     }
 
     fn allow(&self, id: &[u8]) -> Result<()> {
         // SAFETY: a live handle; libfido2 copies the ID.
         check("allow a credential", unsafe {
-            ffi::fido_assert_allow_cred(self.ptr, id.as_ptr(), id.len())
+            ffi::fido_assert_allow_cred(self.as_ptr(), id.as_ptr(), id.len())
         })
     }
 
@@ -616,30 +712,39 @@ impl Handle<ffi::fido_assert_t> {
         };
         // SAFETY: a live handle.
         check("ask for user verification", unsafe {
-            ffi::fido_assert_set_uv(self.ptr, uv)
+            ffi::fido_assert_set_uv(self.as_ptr(), uv)
         })
     }
 
     fn set_hmac_salt(&self, salt: &[u8; 32]) -> Result<()> {
         // SAFETY: a live handle.
         check("ask for hmac-secret", unsafe {
-            ffi::fido_assert_set_extensions(self.ptr, ffi::FIDO_EXT_HMAC_SECRET)
+            ffi::fido_assert_set_extensions(self.as_ptr(), ffi::FIDO_EXT_HMAC_SECRET)
         })?;
         // SAFETY: a live handle; libfido2 copies the salt.
         check("set the hmac-secret salt", unsafe {
-            ffi::fido_assert_set_hmac_salt(self.ptr, salt.as_ptr(), salt.len())
+            ffi::fido_assert_set_hmac_salt(self.as_ptr(), salt.as_ptr(), salt.len())
         })
     }
+}
 
-    /// A copy of one field of assertion 0, which must exist.
-    fn field(
-        &self,
-        ptr: unsafe extern "C" fn(*const ffi::fido_assert_t, usize) -> *const c_uchar,
-        len: unsafe extern "C" fn(*const ffi::fido_assert_t, usize) -> usize,
-    ) -> Option<Vec<u8>> {
-        // SAFETY: a live handle with an assertion at index 0 (`fido_assert_count`
-        // was checked); libfido2 owns the bytes.
-        unsafe { copy_out(ptr(self.ptr, 0), len(self.ptr, 0)) }
+/// A credential handle populated by `fido_dev_make_cred`.
+struct CompletedCred(Handle<ffi::fido_cred_t>);
+
+impl CompletedCred {
+    /// The credential the device just made.
+    fn made(self) -> Result<Credential> {
+        // SAFETY: a live handle that `fido_dev_make_cred` filled.
+        let id = unsafe {
+            copy_out(
+                ffi::fido_cred_id_ptr(self.0.as_ptr()),
+                ffi::fido_cred_id_len(self.0.as_ptr()),
+            )
+        }
+        .ok_or(Error::Missing("the credential ID"))?;
+        // SAFETY: as above.
+        let alg = CoseAlg::try_from(unsafe { ffi::fido_cred_type(self.0.as_ptr()) })?;
+        Ok(Credential { id, alg })
     }
 }
 
@@ -652,10 +757,10 @@ impl Handle<ffi::fido_cred_t> {
         )
     }
 
-    fn set_type(&self, alg: i32) -> Result<()> {
+    fn set_type(&self, alg: CoseAlg) -> Result<()> {
         // SAFETY: a live handle.
         check("set the algorithm", unsafe {
-            ffi::fido_cred_set_type(self.ptr, alg)
+            ffi::fido_cred_set_type(self.as_ptr(), alg.id())
         })
     }
 
@@ -671,16 +776,16 @@ impl Handle<ffi::fido_cred_t> {
     ) -> Result<()> {
         // SAFETY: a live handle; libfido2 copies every buffer.
         check("set the challenge", unsafe {
-            ffi::fido_cred_set_clientdata_hash(self.ptr, cdh.as_ptr(), cdh.len())
+            ffi::fido_cred_set_clientdata_hash(self.as_ptr(), cdh.as_ptr(), cdh.len())
         })?;
         // SAFETY: as above.
         check("set the relying party", unsafe {
-            ffi::fido_cred_set_rp(self.ptr, rp.as_ptr(), rp_name.as_ptr())
+            ffi::fido_cred_set_rp(self.as_ptr(), rp.as_ptr(), rp_name.as_ptr())
         })?;
         // SAFETY: as above.
         check("set the user", unsafe {
             ffi::fido_cred_set_user(
-                self.ptr,
+                self.as_ptr(),
                 req.user_id.as_ptr(),
                 req.user_id.len(),
                 user.as_ptr(),
@@ -690,30 +795,15 @@ impl Handle<ffi::fido_cred_t> {
         })?;
         // SAFETY: as above.
         check("make it non-discoverable", unsafe {
-            ffi::fido_cred_set_rk(self.ptr, ffi::FIDO_OPT_OMIT)
+            ffi::fido_cred_set_rk(self.as_ptr(), ffi::FIDO_OPT_OMIT)
         })?;
         if req.hmac_secret {
             // SAFETY: as above.
             check("ask for hmac-secret", unsafe {
-                ffi::fido_cred_set_extensions(self.ptr, ffi::FIDO_EXT_HMAC_SECRET)
+                ffi::fido_cred_set_extensions(self.as_ptr(), ffi::FIDO_EXT_HMAC_SECRET)
             })?;
         }
         Ok(())
-    }
-
-    /// The credential the device just made.
-    fn made(&self) -> Result<Credential> {
-        // SAFETY: a live handle that `fido_dev_make_cred` filled.
-        let id = unsafe {
-            copy_out(
-                ffi::fido_cred_id_ptr(self.ptr),
-                ffi::fido_cred_id_len(self.ptr),
-            )
-        }
-        .ok_or(Error::Missing("the credential ID"))?;
-        // SAFETY: as above.
-        let alg = unsafe { ffi::fido_cred_type(self.ptr) };
-        Ok(Credential { id, alg })
     }
 }
 
