@@ -289,14 +289,15 @@ fn passphrase_key(passphrase: &[u8], salt: &[u8], iterations: u64) -> Result<Sec
 fn protect_key(key: &ExchangeKeyPair, secret: &[u8]) -> Result<Vec<u8>, Error> {
     let mut salt = [0u8; 16];
     Rand::fill(&mut salt)?;
-    let sealing = passphrase_key(secret, &salt, PBKDF2_ITERATIONS)?;
-    let sealed = primitives::seal(sealing.as_ref(), key.to_jwk()?.as_ref())?;
-    Ok(Writer::new(DEVICE_KEY_MAGIC)
-        .u8(KDF_PBKDF2_SHA512)
+    let sealing =
+        primitives::OneShotKey::try_new(passphrase_key(secret, &salt, PBKDF2_ITERATIONS)?)?;
+    let sealed = sealing.seal(key.to_jwk()?.as_ref())?;
+    let mut w = Writer::new(DEVICE_KEY_MAGIC);
+    w.u8(KDF_PBKDF2_SHA512)
         .u64(PBKDF2_ITERATIONS)
         .fixed(&salt)
-        .bytes(&sealed)
-        .finish())
+        .bytes(&sealed);
+    Ok(w.finish())
 }
 
 /// Write `key` to the device key file under `passphrase`.
@@ -318,8 +319,8 @@ fn unprotect_key(bytes: &[u8], secret: &[u8]) -> Result<ExchangeKeyPair, Error> 
     let salt: [u8; 16] = r.fixed()?;
     let sealed = r.bytes()?.to_vec();
     r.finish()?;
-    let sealing = passphrase_key(secret, &salt, iterations)?;
-    let jwk = primitives::open(sealing.as_ref(), &sealed).map_err(|_| "wrong passphrase")?;
+    let sealing = primitives::OneShotKey::try_new(passphrase_key(secret, &salt, iterations)?)?;
+    let jwk = sealing.open(&sealed).map_err(|_| "wrong passphrase")?;
     Ok(ExchangeKeyPair::from_jwk(jwk.as_ref())?)
 }
 
@@ -360,19 +361,23 @@ impl PasskeyWrap {
         Rand::fill(&mut cdh)?;
         // A PIN verifies the user, which changes the answer: give it only
         // when the key was wrapped with one.
-        let answer = auth.assert(
+        let uv = if self.uv {
+            match pin {
+                Some(p) => kuipa_fido2::UserVerification::Pin(p),
+                None => kuipa_fido2::UserVerification::Required,
+            }
+        } else {
+            kuipa_fido2::UserVerification::Discouraged
+        };
+        let (_, secret) = auth.assert_hmac(
             &kuipa_fido2::AssertionRequest {
                 rp_id: &self.rp_id,
                 client_data_hash: &cdh,
                 allow: std::slice::from_ref(&self.credential_id),
-                user_verification: self.uv,
-                hmac_salt: Some(salt),
             },
-            pin.filter(|_| self.uv),
+            salt,
+            uv,
         )?;
-        let secret = answer
-            .hmac_secret
-            .ok_or("the security key gave no hmac-secret")?;
         Ok(kuipa_enroll::seal::DOMAIN.derive_key(
             primitives::SHA256,
             &[secret.as_ref()],
@@ -392,26 +397,25 @@ fn protect_with_passkey(
 ) -> Result<Vec<u8>, Error> {
     let mut salt = [0u8; 32];
     Rand::fill(&mut salt)?;
-    let sealing = wrap.sealing_key(&salt, pin, auth)?;
-    let sealed = primitives::seal(sealing.as_ref(), key.to_jwk()?.as_ref())?;
-    Ok(Writer::new(DEVICE_KEY_MAGIC)
-        .u8(KDF_FIDO2_HMAC_SECRET)
+    let sealing = primitives::OneShotKey::try_new(wrap.sealing_key(&salt, pin, auth)?)?;
+    let sealed = sealing.seal(key.to_jwk()?.as_ref())?;
+    let mut w = Writer::new(DEVICE_KEY_MAGIC);
+    w.u8(KDF_FIDO2_HMAC_SECRET)
         .str(&wrap.rp_id)
         .bytes(&wrap.credential_id)
         .u8(u8::from(wrap.uv))
         .fixed(&salt)
-        .bytes(&sealed)
-        .finish())
+        .bytes(&sealed);
+    Ok(w.finish())
 }
 
 /// `key` as a user-scoped credential of this host's TPM:
 /// `IPDK kdf(3) credential`.
 fn protect_with_tpm(key: &ExchangeKeyPair) -> Result<Vec<u8>, Error> {
     let credential = tpm::encrypt(tpm::Scope::User, tpm::DEVICE, key.to_jwk()?.as_ref())?;
-    Ok(Writer::new(DEVICE_KEY_MAGIC)
-        .u8(KDF_TPM2)
-        .bytes(&credential)
-        .finish())
+    let mut w = Writer::new(DEVICE_KEY_MAGIC);
+    w.u8(KDF_TPM2).bytes(&credential);
+    Ok(w.finish())
 }
 
 /// Is the key file one `protect_with_tpm` made?
@@ -451,8 +455,9 @@ fn unprotect_any(
     let salt: [u8; 32] = r.fixed()?;
     let sealed = r.bytes()?.to_vec();
     r.finish()?;
-    let sealing = wrap.sealing_key(&salt, pin_of(secret)?, auth)?;
-    let jwk = primitives::open(sealing.as_ref(), &sealed).map_err(
+    let sealing =
+        primitives::OneShotKey::try_new(wrap.sealing_key(&salt, pin_of(secret)?, auth)?)?;
+    let jwk = sealing.open(&sealed).map_err(
         |_| "the security key does not open this device key (another key, or another PIN setting)",
     )?;
     Ok(ExchangeKeyPair::from_jwk(jwk.as_ref())?)
@@ -946,15 +951,18 @@ impl<'a> SealClient<'a> {
             );
         }
         let allow = info.credential_ids()?;
+        let uv = match (info.user_verification, pin) {
+            (_, Some(p)) => kuipa_fido2::UserVerification::Pin(p),
+            (true, None) => kuipa_fido2::UserVerification::Required,
+            (false, None) => kuipa_fido2::UserVerification::Discouraged,
+        };
         let a = self.authenticator.assert(
             &kuipa_fido2::AssertionRequest {
                 rp_id: &info.rp_id,
                 client_data_hash: challenge,
                 allow: &allow,
-                user_verification: info.user_verification,
-                hmac_salt: None,
             },
-            pin,
+            uv,
         )?;
         Ok(kuipa_enroll::passkey::Assertion {
             credential_id: a.credential_id,
@@ -1466,8 +1474,13 @@ impl<'a> SealClient<'a> {
             (self.user.device(passphrase, self.authenticator)?, kind)
         } else {
             let key = ExchangeKeyPair::generate(KemAlg::MlKem768)?;
+            let path = self.user.device_key();
             write_device_key(self.user, &key, passphrase)?;
-            (HostDevice::File(key), DeviceType::File)
+            let added = self.register_device(name, &HostDevice::File(key), DeviceType::File);
+            if added.is_err() {
+                let _ = fs::remove_file(&path);
+            }
+            return added;
         };
         self.register_device(name, &key, kind)
     }
@@ -1516,8 +1529,13 @@ impl<'a> SealClient<'a> {
         };
         let key = ExchangeKeyPair::generate(KemAlg::MlKem768)?;
         let wrapped = protect_with_passkey(&key, &wrap, pin, self.authenticator)?;
-        self.user.write(&self.user.device_key(), &wrapped)?;
-        self.register_device(name, &HostDevice::File(key), DeviceType::Passkey)
+        let path = self.user.device_key();
+        self.user.write(&path, &wrapped)?;
+        let added = self.register_device(name, &HostDevice::File(key), DeviceType::Passkey);
+        if added.is_err() {
+            let _ = fs::remove_file(&path);
+        }
+        added
     }
 
     /// `kuipa seal device add --tpm`: make this host's device key now,
@@ -1614,10 +1632,8 @@ impl<'a> SealClient<'a> {
         uri: &str,
         pin: &[u8],
     ) -> Result<Value, Error> {
-        if self.user.device_key().exists() {
-            return Err(
-                "this host already has a passphrase device key: one device per host".into(),
-            );
+        if self.user.device_key().exists() || self.user.token().is_some() {
+            return Err("this host already has a device key: one device per host".into());
         }
         let config = TokenConfig {
             module: module.to_path_buf(),
