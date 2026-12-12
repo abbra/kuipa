@@ -300,11 +300,11 @@ impl Assertion {
     /// Encode.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(ASSERTION_MAGIC)
-            .bytes(&self.credential_id)
+        let mut w = Writer::new(ASSERTION_MAGIC);
+        w.bytes(&self.credential_id)
             .bytes(&self.authenticator_data)
-            .bytes(&self.signature)
-            .finish()
+            .bytes(&self.signature);
+        w.finish()
     }
 
     /// Decode.
@@ -462,12 +462,16 @@ pub mod soft {
         Algorithm, Assertion, DigestAlg, FLAG_UP, FLAG_UV, Pkey, Public, SignInit, b64, primitives,
     };
 
+    enum SoftKey {
+        Classic(Pkey<Private>),
+        MlDsa(SigningKey),
+    }
+
     /// One credential: its ID, key and `hmac-secret` key.
     pub struct SoftAuthenticator {
         id: Vec<u8>,
         alg: Algorithm,
-        classic: Option<Pkey<Private>>,
-        ml_dsa: Option<SigningKey>,
+        key: SoftKey,
         cred_random: [u8; 32],
     }
 
@@ -491,12 +495,12 @@ pub mod soft {
         /// If OpenSSL cannot make the key.
         #[must_use]
         pub fn new(alg: Algorithm) -> Self {
-            let (classic, ml_dsa) = match alg {
-                Algorithm::Es256 => (Some(keygen(c"EC", Some(c"P-256"))), None),
-                Algorithm::Es384 => (Some(keygen(c"EC", Some(c"P-384"))), None),
-                Algorithm::EdDsa => (Some(keygen(c"ED25519", None)), None),
-                Algorithm::Rs256 => (Some(keygen(c"RSA", None)), None),
-                Algorithm::MlDsa(a) => (None, Some(SigningKey::generate(a).expect("ML-DSA"))),
+            let key = match alg {
+                Algorithm::Es256 => SoftKey::Classic(keygen(c"EC", Some(c"P-256"))),
+                Algorithm::Es384 => SoftKey::Classic(keygen(c"EC", Some(c"P-384"))),
+                Algorithm::EdDsa => SoftKey::Classic(keygen(c"ED25519", None)),
+                Algorithm::Rs256 => SoftKey::Classic(keygen(c"RSA", None)),
+                Algorithm::MlDsa(a) => SoftKey::MlDsa(SigningKey::generate(a).expect("ML-DSA")),
             };
             let mut id = vec![0u8; 32];
             let mut cred_random = [0u8; 32];
@@ -505,8 +509,7 @@ pub mod soft {
             Self {
                 id,
                 alg,
-                classic,
-                ml_dsa,
+                key,
                 cred_random,
             }
         }
@@ -525,10 +528,9 @@ pub mod soft {
         /// If OpenSSL cannot write the key.
         #[must_use]
         pub fn to_json(&self) -> serde_json::Value {
-            let pem = match (&self.classic, &self.ml_dsa) {
-                (Some(k), _) => k.to_pem().expect("PEM"),
-                (None, Some(k)) => k.to_pem().expect("PEM"),
-                (None, None) => unreachable!("a credential has a key"),
+            let pem = match &self.key {
+                SoftKey::Classic(k) => k.to_pem().expect("PEM"),
+                SoftKey::MlDsa(k) => k.to_pem().expect("PEM"),
             };
             serde_json::json!({
                 "id": b64::encode(&self.id),
@@ -543,15 +545,14 @@ pub mod soft {
         pub fn from_json(v: &serde_json::Value) -> Option<Self> {
             let alg = Algorithm::from_cose(v.get("alg")?.as_i64()?)?;
             let pem = v.get("key")?.as_str()?.as_bytes();
-            let (classic, ml_dsa) = match alg {
-                Algorithm::MlDsa(_) => (None, Some(SigningKey::from_pem(pem).ok()?)),
-                _ => (Some(Pkey::<Private>::from_pem(pem).ok()?), None),
+            let key = match alg {
+                Algorithm::MlDsa(_) => SoftKey::MlDsa(SigningKey::from_pem(pem).ok()?),
+                _ => SoftKey::Classic(Pkey::<Private>::from_pem(pem).ok()?),
             };
             Some(Self {
                 id: b64::decode(v.get("id")?.as_str()?).ok()?,
                 alg,
-                classic,
-                ml_dsa,
+                key,
                 cred_random: b64::decode(v.get("cred_random")?.as_str()?)
                     .ok()?
                     .try_into()
@@ -572,17 +573,19 @@ pub mod soft {
         }
 
         fn spki(&self) -> Vec<u8> {
-            if let Some(k) = &self.classic {
-                return Pkey::<Public>::from(k.clone())
+            match &self.key {
+                SoftKey::Classic(k) => Pkey::<Public>::from(k.clone())
                     .public_key_to_der()
-                    .expect("SPKI");
+                    .expect("SPKI"),
+                SoftKey::MlDsa(k) => {
+                    let public = k.public();
+                    native_ossl::pkey_builder::RawKeyBuilder::new(public.alg().name())
+                        .pub_key(public.as_bytes())
+                        .build_public()
+                        .and_then(|k| k.public_key_to_der())
+                        .expect("SPKI")
+                }
             }
-            let public = self.ml_dsa.as_ref().expect("a key").public();
-            native_ossl::pkey_builder::RawKeyBuilder::new(public.alg().name())
-                .pub_key(public.as_bytes())
-                .build_public()
-                .and_then(|k| k.public_key_to_der())
-                .expect("SPKI")
         }
 
         /// The `ipaPassKey` value IPA would store for the credential.
@@ -619,21 +622,19 @@ pub mod soft {
             auth_data.extend_from_slice(&7u32.to_be_bytes());
             let mut signed = auth_data.clone();
             signed.extend_from_slice(client_data_hash);
-            let signature = if let Some(k) = &self.ml_dsa {
-                k.sign(&signed).expect("ML-DSA")
-            } else {
-                let digest = match self.alg {
-                    Algorithm::Es256 | Algorithm::Rs256 => Some(primitives::SHA256),
-                    Algorithm::Es384 => Some(primitives::SHA384),
-                    Algorithm::EdDsa | Algorithm::MlDsa(_) => None,
+            let signature = match &self.key {
+                SoftKey::MlDsa(k) => k.sign(&signed).expect("ML-DSA"),
+                SoftKey::Classic(k) => {
+                    let digest = match self.alg {
+                        Algorithm::Es256 | Algorithm::Rs256 => Some(primitives::SHA256),
+                        Algorithm::Es384 => Some(primitives::SHA384),
+                        Algorithm::EdDsa | Algorithm::MlDsa(_) => None,
+                    }
+                    .map(|h| DigestAlg::fetch(h, None).expect("digest"));
+                    Signer::new(k, &SignInit::new(digest.as_ref(), None))
+                        .and_then(|mut s| s.sign_oneshot(&signed))
+                        .expect("signature")
                 }
-                .map(|h| DigestAlg::fetch(h, None).expect("digest"));
-                Signer::new(
-                    self.classic.as_ref().expect("a key"),
-                    &SignInit::new(digest.as_ref(), None),
-                )
-                .and_then(|mut s| s.sign_oneshot(&signed))
-                .expect("signature")
             };
             Assertion {
                 credential_id: self.id.clone(),
