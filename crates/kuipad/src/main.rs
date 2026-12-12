@@ -392,6 +392,8 @@ fn head_of(store: &KeyStore) -> Result<(u64, kuipa_enroll::merkle::Hash), Error>
 
 /// `trust-invitation`: issue an invitation for another realm (§17.4).
 fn trust_invitation(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Error> {
+    let directory = LdapDirectory::new(cfg)?;
+    kuipa_enroll::trust::check_domain_level(directory.domain_level()?)?;
     let anchor = store.anchor()?;
     let direction = if args.flag("two-way") {
         kuipa_enroll::trust::TrustDirection::Both
@@ -405,7 +407,7 @@ fn trust_invitation(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), E
     )?;
     let days = args.bounded_days(7)?;
     let not_after = tang_pqc::now() + days.as_secs();
-    LdapDirectory::new(cfg)?.add_trust_invitation(&invitation.secret_hash()?, not_after)?;
+    directory.add_trust_invitation(&invitation.secret_hash()?, not_after)?;
     println!("{}", String::from_utf8_lossy(invitation.encode().as_ref()));
     Ok(())
 }

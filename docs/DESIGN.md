@@ -2776,12 +2776,11 @@ IPVS  version 1: op(1 spend, 2 release: refused) sender receiver fqdn voucher to
 IPVM  realm fqdn server hostgroup not_before(u64) not_after(u64) lease(u64) binding             voucher message (no version; binding: empty, 32 or 48 bytes)
 IPVO  key(32) realm fqdn server hostgroup not_before(u64) not_after(u64) lease(u64) binding
       salt(32) signature                                                         voucher
-IPTQ  alg kid(32) realm initiator ct ek_e sealed                                trust request
-IPTT  alg kid(32) signer(32) realm initiator H(ct) H(ek_e)                      trust transcript input (no version)
-IPTB  secret realm domain n[server] n[anchor(32)] delegation(JSON)
-      signer_key(JWK) signature                                                  sealed trust request body (no version)
+IPTQ  alg kid(32) realm initiator direction ct ek_e sealed                      trust request
+IPTT  alg kid(32) signer(32) realm initiator direction H(ct) H(ek_e)            trust transcript input (no version)
+IPTB  secret realm-description delegation(JSON) signer_key(JWK) signature level(u32)  sealed trust request body (no version)
 IPTS  ct_e sealed                                                                trust response
-IPTP  realm domain n[server] n[anchor(32)]                                       sealed trust response payload (no version)
+IPTP  realm-description level(u32)                                              sealed trust response payload (no version)
 IPLF  kind(2) time(u64) index(h) body                                           typed log leaf (DESIGN-tlog.md §1)
 IPLT  target(u64) reason                                                        tombstone body (DESIGN-tlog.md §2)
 IPLH  log(h) size(u64) root(h) time(u64)                                        log head (signed, DESIGN-tlog.md §3)
@@ -3009,9 +3008,9 @@ sequenceDiagram
     Note over B: kuipad trust-invitation [--two-way]<br/>ipa-ku-trust1:REALM-B:B anchor:direction:one-time secret
     B-->>A: Invitation, out of band
     Note over A: kuipad establish-trust --invitation-file F --server B [--two-way]<br/>(ct, ss) = Encaps(ek_trust)<br/>(dk_e, ek_e) = KeyGen()<br/>T = H("IPTT" ‖ alg ‖ kid ‖ B signer ‖ realm B ‖ realm A ‖ direction ‖ H(ct) ‖ H(ek_e))<br/>k = HKDF(ss, "req" ‖ T)
-    A->>B: POST /ipa/ku/trust/{kid}: IPTQ(alg, kid, realm B, realm A, direction, ct, ek_e, GCM_k(secret, A's realm, A's delegation, A's server key, ML-DSA(A's server key, T, "ipa-ku-trust/v1 request")))
+    A->>B: POST /ipa/ku/trust/{kid}: IPTQ(alg, kid, realm B, realm A, direction, ct, ek_e, GCM_k(secret, A's realm, A's delegation, A's server key, ML-DSA(A's server key, T, "ipa-ku-trust/v1 request"), A's domain level))
     Note over B: (ct_e, ss_e) = Encaps(ek_e)<br/>T' = H(T ‖ H(ct_e))<br/>k' = HKDF(ss ‖ ss_e, "rsp" ‖ T')<br/>trust secret = HKDF(ss ‖ ss_e, "trust-secret" ‖ T')
-    B-->>A: IPTS(ct_e, GCM_k'(B's realm))
+    B-->>A: IPTS(ct_e, GCM_k'(B's realm, B's domain level))
 ```
 
 * **Invitation.** It carries B's realm, an anchor of B, the issuer's
@@ -3026,13 +3025,16 @@ sequenceDiagram
   are not compatible; regenerate invitations when updating the daemons.
 * **Request.** It goes to one of B's trust keys (`ipa_use: "trust"`), in its
   own protocol domain `ipa-ku-trust/v1`, so nothing in it can be taken for a
-  join. B uses up the invitation, then checks:
+  join. Before consuming the invitation or recording a trust, B checks:
   * A's description: safe names, another realm, servers, anchors of
     its own, and, if it has them, a well-formed domain SID and valid,
     disjoint ID ranges;
   * A's delegation, verified with the anchors A sends, names realm A;
   * the signing key sent is the one A's delegation delegates to, and it
     signed `T`.
+  * A's authenticated domain level and B's current LDAP domain level are at
+    least 2. A checks its own current level before sending and checks B's
+    authenticated response level before recording. A missing level fails.
   The request thus comes from a server of A, holding the invitation.
 * **Trust secret.** Both sides derive it from both encapsulations, so
   neither chooses it alone. Each directory records the partner as a FreeIPA
