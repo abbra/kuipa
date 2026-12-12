@@ -189,11 +189,9 @@ impl KeysFetch {
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let alg = self.alg.map_or(0, WrapAlg::id);
-        Ok(Writer::new(FETCH_MAGIC)
-            .u8(self.namespace.id())
-            .str(&self.nickname)
-            .u8(alg)
-            .finish())
+        let mut w = Writer::new(FETCH_MAGIC);
+        w.u8(self.namespace.id()).str(&self.nickname).u8(alg);
+        Ok(w.finish())
     }
 
     /// Decode.
@@ -249,7 +247,9 @@ impl KeysAnswer {
         if self.value.len() > MAX_VALUE {
             return Err(Error::Malformed("value"));
         }
-        Ok(Writer::new(ANSWER_MAGIC).bytes(&self.value).finish())
+        let mut w = Writer::new(ANSWER_MAGIC);
+        w.bytes(&self.value);
+        Ok(w.finish())
     }
 
     /// Decode.

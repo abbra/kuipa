@@ -133,12 +133,12 @@ impl Leaf {
     /// bytes, length prefixed.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(LEAF_MAGIC)
-            .fixed(&self.kind.0.to_be_bytes())
+        let mut w = Writer::new(LEAF_MAGIC);
+        w.fixed(&self.kind.0.to_be_bytes())
             .u64(self.time)
             .bytes(&self.index)
-            .bytes(&self.body)
-            .finish()
+            .bytes(&self.body);
+        w.finish()
     }
 
     /// Parse a leaf.
@@ -204,10 +204,9 @@ impl Tombstone {
     /// `IPLT ‖ 1 ‖ target ‖ reason`.
     #[must_use]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(TOMBSTONE_MAGIC)
-            .u64(self.target)
-            .str(&self.reason)
-            .finish()
+        let mut w = Writer::new(TOMBSTONE_MAGIC);
+        w.u64(self.target).str(&self.reason);
+        w.finish()
     }
 
     /// Parse a tombstone body.
@@ -281,11 +280,13 @@ impl Opening {
     pub fn leaf(&self, alg: TreeHash) -> Result<Leaf> {
         let commitment =
             primitives::digest(alg.openssl_name(), &[COMMITMENT_CONTEXT, &self.to_bytes()])?;
+        let mut w = Writer::new(COMMITMENT_MAGIC);
+        w.bytes(&commitment);
         Ok(Leaf {
             kind: self.kind,
             time: public_time(self.time),
             index: Hash::zero(alg),
-            body: Writer::new(COMMITMENT_MAGIC).bytes(&commitment).finish(),
+            body: w.finish(),
         })
     }
 
@@ -301,13 +302,13 @@ impl Opening {
     /// `IPLO ‖ 1 ‖ kind(2) ‖ time ‖ salt(32) ‖ subject ‖ event`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(OPENING_MAGIC)
-            .fixed(&self.kind.0.to_be_bytes())
+        let mut w = Writer::new(OPENING_MAGIC);
+        w.fixed(&self.kind.0.to_be_bytes())
             .u64(self.time)
             .fixed(&self.salt)
             .bytes(&self.subject)
-            .bytes(&self.event)
-            .finish()
+            .bytes(&self.event);
+        w.finish()
     }
 
     /// Parse an opening, **unchecked**: see [`opens`](Self::opens).
@@ -579,12 +580,12 @@ impl Head {
     /// the log's algorithm, 32 or 48 bytes, length prefixed.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(HEAD_MAGIC)
-            .bytes(&self.log.0)
+        let mut w = Writer::new(HEAD_MAGIC);
+        w.bytes(&self.log.0)
             .u64(self.size)
             .bytes(&self.root)
-            .u64(self.time)
-            .finish()
+            .u64(self.time);
+        w.finish()
     }
 
     /// Parse a head.
@@ -646,10 +647,9 @@ pub struct Cosignature {
 
 impl Cosignature {
     fn statement(time: u64, head: &Head) -> Vec<u8> {
-        Writer::new(COSIGNATURE_MAGIC)
-            .u64(time)
-            .bytes(&head.to_bytes())
-            .finish()
+        let mut w = Writer::new(COSIGNATURE_MAGIC);
+        w.u64(time).bytes(&head.to_bytes());
+        w.finish()
     }
 }
 
@@ -836,12 +836,9 @@ pub struct Receipt {
 
 impl Receipt {
     fn statement(log: &LogId, index: u64, leaf: &Hash, time: u64) -> Vec<u8> {
-        Writer::new(RECEIPT_MAGIC)
-            .fixed(&log.0)
-            .u64(index)
-            .fixed(leaf)
-            .u64(time)
-            .finish()
+        let mut w = Writer::new(RECEIPT_MAGIC);
+        w.fixed(&log.0).u64(index).fixed(leaf).u64(time);
+        w.finish()
     }
 
     /// Sign a receipt with the log's key.
@@ -892,13 +889,13 @@ impl Receipt {
     /// prefixed.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(RECEIPT_MAGIC)
-            .bytes(&self.log.0)
+        let mut w = Writer::new(RECEIPT_MAGIC);
+        w.bytes(&self.log.0)
             .u64(self.index)
             .bytes(&self.leaf)
             .u64(self.time)
-            .bytes(&self.signature)
-            .finish()
+            .bytes(&self.signature);
+        w.finish()
     }
 
     /// Parse a receipt, **unverified**.
@@ -1050,11 +1047,11 @@ impl SealEvent {
     /// length prefixed.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(SEAL_EVENT_MAGIC)
-            .u8(self.action as u8)
+        let mut w = Writer::new(SEAL_EVENT_MAGIC);
+        w.u8(self.action as u8)
             .str(self.device.as_deref().unwrap_or_default())
-            .bytes(&self.digest)
-            .finish()
+            .bytes(&self.digest);
+        w.finish()
     }
 
     /// Parse a seal leaf's body.
@@ -1094,10 +1091,9 @@ impl Query {
     /// `IPLQ ‖ 1 ‖ seal ‖ from`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(QUERY_MAGIC)
-            .str(&self.seal)
-            .u64(self.from)
-            .finish()
+        let mut w = Writer::new(QUERY_MAGIC);
+        w.str(&self.seal).u64(self.from);
+        w.finish()
     }
 
     /// Parse a query.
