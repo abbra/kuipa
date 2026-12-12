@@ -33,7 +33,7 @@ pub mod keccak;
 mod primitives;
 pub mod proof;
 
-pub use circuit::{Circuit, Gate, Wire};
+pub use circuit::{Circuit, CircuitBuilder, Gate, Wire};
 pub use field::Level;
 pub use proof::{Proof, prove, prove_at, verify, verify_at};
 

@@ -6,7 +6,7 @@
 //! A state is 1600 wires, lane `(x, y)` at `64·(x + 5y)`, bit `z` of the
 //! lane at `+ z` — the byte order of FIPS 202's state string.
 
-use crate::circuit::{Circuit, Wire};
+use crate::circuit::{CircuitBuilder, Wire};
 
 const ROUND_CONSTANTS: [u64; 24] = [
     0x0000_0000_0000_0001,
@@ -49,11 +49,11 @@ const fn lane(x: usize, y: usize) -> usize {
 }
 
 /// Append Keccak-f\[1600\] of `state` to `c`; returns the new state.
-pub fn permutation(circuit: &mut Circuit, state: &[Wire; 1600]) -> [Wire; 1600] {
+pub fn permutation(circuit: &mut CircuitBuilder, state: &[Wire; 1600]) -> [Wire; 1600] {
     let mut lanes = *state;
     for round_const in ROUND_CONSTANTS {
         // θ
-        let mut col = [0u32; 320];
+        let mut col = [state[0]; 320];
         for x in 0..5 {
             for z in 0..64 {
                 let mut acc = lanes[lane(x, 0) + z];
@@ -74,7 +74,7 @@ pub fn permutation(circuit: &mut Circuit, state: &[Wire; 1600]) -> [Wire; 1600] 
             }
         }
         // ρ and π: B[y, 2x+3y] = rot(A[x, y], r[x][y]).
-        let mut rho_pi = [0u32; 1600];
+        let mut rho_pi = [state[0]; 1600];
         for x in 0..5 {
             for y in 0..5 {
                 let rot = ROTATIONS[x][y] as usize;
@@ -166,12 +166,13 @@ mod tests {
 
     #[test]
     fn the_circuit_is_the_permutation() {
-        let mut c = Circuit::new(1600);
-        let input: [Wire; 1600] = std::array::from_fn(|i| c.input(u32::try_from(i).unwrap()));
-        let out = permutation(&mut c, &input);
+        let mut b = CircuitBuilder::new(1600);
+        let input: [Wire; 1600] = std::array::from_fn(|i| b.input(u32::try_from(i).unwrap()));
+        let out = permutation(&mut b, &input);
         for w in out {
-            c.output(w);
+            b.output(w);
         }
+        let c = b.build().unwrap();
         assert_eq!(c.ands(), 24 * 1600);
         let state: [u64; 25] =
             std::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1));

@@ -2,19 +2,19 @@
 //! its sizes, at both levels.
 
 use ml_dsa_zk::keccak::{permutation, permute, to_bits};
-use ml_dsa_zk::{Circuit, Error, Level, Proof, Wire, prove_at, verify_at};
+use ml_dsa_zk::{Circuit, CircuitBuilder, Error, Level, Proof, Wire, prove_at, verify_at};
 
 const LEVELS: [Level; 2] = [Level::L128, Level::L256];
 
 /// `x₀ ∧ x₁ = out₀`, `x₀ ⊕ ¬x₂ = out₁`.
 fn small() -> Circuit {
-    let mut c = Circuit::new(3);
+    let mut c = CircuitBuilder::new(3);
     let a = c.and(c.input(0), c.input(1));
     let n = c.not(c.input(2));
     let x = c.xor(c.input(0), n);
     c.output(a);
     c.output(x);
-    c
+    c.build().unwrap()
 }
 
 #[test]
@@ -74,12 +74,13 @@ fn a_proof_proves_only_its_outputs() {
             ));
         }
         // Another circuit of the same shape.
-        let mut other = Circuit::new(3);
+        let mut other = CircuitBuilder::new(3);
         let and = other.and(other.input(0), other.input(2));
         let not = other.not(other.input(2));
         let xor = other.xor(other.input(0), not);
         other.output(and);
         other.output(xor);
+        let other = other.build().unwrap();
         assert!(verify_at(level, &other, &outputs, &proof).is_err());
     }
 }
@@ -113,12 +114,13 @@ fn every_byte_of_a_proof_matters() {
 #[test]
 fn a_keccak_preimage_is_proven_without_revealing_it() {
     // The statement: "I know a state whose Keccak-f[1600] image is this".
-    let mut c = Circuit::new(1600);
-    let input: [Wire; 1600] = std::array::from_fn(|i| c.input(u32::try_from(i).unwrap()));
-    let out = permutation(&mut c, &input);
+    let mut b = CircuitBuilder::new(1600);
+    let input: [Wire; 1600] = std::array::from_fn(|i| b.input(u32::try_from(i).unwrap()));
+    let out = permutation(&mut b, &input);
     for w in out {
-        c.output(w);
+        b.output(w);
     }
+    let c = b.build().unwrap();
     let secret: [u64; 25] = std::array::from_fn(|i| {
         0xdead_beef_u64.rotate_left(u32::try_from(i).unwrap()) ^ (i as u64)
     });
