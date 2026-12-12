@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use agirru_crdt::GenerationClock;
 use kuipa_enroll::anchors::{AnchorState, Entry, Trust};
-use kuipa_enroll::bundle::{Bundle, Mode, Opener, StageParams};
+use kuipa_enroll::bundle::{Bundle, Opener, StageParams, StageTarget};
 use kuipa_enroll::delegation::{Claim, Delegation, SignedVouch, VOUCH_VALIDITY};
 use kuipa_enroll::escrow::{EscrowRequest, Kind, RegisterParams, SealId, Sealed, Sealer};
 use kuipa_enroll::join::{
@@ -1035,8 +1035,7 @@ fn offline_enrollment_modes_a_and_b() {
     // Mode A: the target prepared a machine key.
     let machine = ExchangeKeyPair::generate(KemAlg::MlKem768).unwrap();
     let params = StageParams {
-        mode: Mode::MachineKey,
-        recipient: Some(machine.public().clone()),
+        target: StageTarget::MachineKey(machine.public().clone()),
         not_after: now() + 7 * 86400,
     };
     let (bundle, secret) = stage(&r, &adv, &params);
@@ -1053,8 +1052,7 @@ fn offline_enrollment_modes_a_and_b() {
 
     // Mode B: a secret for the enrollment string.
     let params = StageParams {
-        mode: Mode::Secret,
-        recipient: None,
+        target: StageTarget::Secret,
         not_after: now() + 86400,
     };
     let (bundle, secret) = stage(&r, &adv, &params);
@@ -1097,8 +1095,7 @@ fn staging_needs_an_administrator() {
     .unwrap();
     let cb = p.channel_binding().unwrap();
     let params = StageParams {
-        mode: Mode::Secret,
-        recipient: None,
+        target: StageTarget::Secret,
         not_after: now() + 86400,
     };
     let (request, _) = p
@@ -1333,15 +1330,15 @@ fn sealed_file_with_a_tpm_share() {
 /// `req` presented under another principal and seal, with its own
 /// commitment.
 fn renamed(req: &EscrowRequest, principal: &Principal, seal: &SealId) -> EscrowRequest {
-    let bytes = tang_pqc::wire::Writer::new(*b"IPEQ")
-        .str(&principal.to_string())
+    let mut w = tang_pqc::wire::Writer::new(*b"IPEQ");
+    w.str(&principal.to_string())
         .fixed(seal.as_bytes())
         .fixed(req.commitment())
         .bytes(&req.recovery().to_bytes())
         .bytes(req.device().map_or(&[][..], |d| d.as_bytes()))
         .bytes(req.session())
-        .bytes(req.ticket())
-        .finish();
+        .bytes(req.ticket());
+    let bytes = w.finish();
     EscrowRequest::from_bytes(&bytes).unwrap()
 }
 

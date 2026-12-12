@@ -188,10 +188,9 @@ impl std::fmt::Debug for SealId {
 /// What a binding commits to: its principal and seal.
 #[must_use]
 pub(crate) fn commitment_data(principal: &Principal, seal: &SealId) -> Vec<u8> {
-    Writer::new(COMMIT_MAGIC)
-        .str(&principal.to_string())
-        .fixed(seal.as_bytes())
-        .finish()
+    let mut w = Writer::new(COMMIT_MAGIC);
+    w.str(&principal.to_string()).fixed(seal.as_bytes());
+    w.finish()
 }
 
 /// One server's way into the sealed object.
@@ -352,7 +351,9 @@ impl Sealer {
             });
             slots.push(Slot {
                 server: realm.server().into(),
-                wrapped: primitives::seal(key.as_ref(), dek.as_ref())?.into(),
+                wrapped: primitives::OneShotKey::try_new(SecretBuf::from_slice(key.as_ref()))?
+                    .seal(dek.as_ref())?
+                    .into(),
                 binding,
                 escrow_key,
                 commitment,
@@ -426,10 +427,20 @@ impl Sealer {
         }
         let (tpm, ciphertext) = match self.tpm {
             Some((share, tpm)) => {
-                let key = tpm_key(self.dek.as_ref(), share.as_ref(), kind, &self.principal)?;
-                (Some(tpm), primitives::seal(key.as_ref(), plain)?.into())
+                let key = primitives::OneShotKey::try_new(tpm_key(
+                    self.dek.as_ref(),
+                    share.as_ref(),
+                    kind,
+                    &self.principal,
+                )?)?;
+                (Some(tpm), key.seal(plain)?.into())
             }
-            None => (None, primitives::seal(self.dek.as_ref(), plain)?.into()),
+            None => (
+                None,
+                primitives::OneShotKey::try_new(self.dek)?
+                    .seal(plain)?
+                    .into(),
+            ),
         };
         Ok(Sealed {
             kind,
@@ -566,17 +577,23 @@ impl Sealed {
             let Ok(key) = pending.finish(&response) else {
                 continue;
             };
-            let dek =
-                primitives::open(key.as_ref(), &slot.wrapped).map_err(|_| Error::BadResponse)?;
+            let dek = primitives::OneShotKey::try_new(SecretBuf::from_slice(key.as_ref()))?
+                .open(&slot.wrapped)
+                .map_err(|_| Error::BadResponse)?;
             return match tpm_share {
                 Some(share) => {
-                    let key = tpm_key(dek.as_ref(), share, self.kind, &self.principal)?;
-                    primitives::open(key.as_ref(), &self.ciphertext)
+                    let key = primitives::OneShotKey::try_new(tpm_key(
+                        dek.as_ref(),
+                        share,
+                        self.kind,
+                        &self.principal,
+                    )?)?;
+                    key.open(&self.ciphertext)
                         .map_err(|_| Error::Policy("the TPM share does not open this seal".into()))
                 }
-                None => {
-                    primitives::open(dek.as_ref(), &self.ciphertext).map_err(|_| Error::BadResponse)
-                }
+                None => primitives::OneShotKey::try_new(dek)?
+                    .open(&self.ciphertext)
+                    .map_err(|_| Error::BadResponse),
             };
         }
         Err(Error::Refused)
@@ -599,7 +616,8 @@ impl Sealed {
         if let Some(t) = &self.tpm {
             w.str(&t.pcrs).bytes(&t.credential);
         }
-        w.bytes(&self.ciphertext).finish()
+        w.bytes(&self.ciphertext);
+        w.finish()
     }
 
     /// Decode from storage: a sealed keytab or file.
@@ -699,9 +717,9 @@ impl RegisterParams {
     /// changed.
     #[must_use]
     pub fn acknowledgement(&self) -> Vec<u8> {
-        Writer::new(REGISTERED_MAGIC)
-            .str(&self.principal.to_string())
-            .finish()
+        let mut w = Writer::new(REGISTERED_MAGIC);
+        w.str(&self.principal.to_string());
+        w.finish()
     }
 
     /// Check the server's answer.

@@ -84,13 +84,47 @@ pub enum Opener<'a> {
     InsecureSignedOnly,
 }
 
+/// How a staged bundle should be encrypted for its target host.
+///
+/// Pairing [`Mode::MachineKey`] with its [`ExchangeKey`] in an enum makes an
+/// unkeyed machine-key request unrepresentable at compile time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StageTarget {
+    /// Mode A: sealed to the target host's public ML-KEM key.
+    MachineKey(ExchangeKey),
+    /// Mode B: sealed under a fresh one-time secret returned to the admin.
+    Secret,
+    /// Mode C: signed only, no confidentiality.
+    SignedOnly,
+}
+
+impl StageTarget {
+    /// The bundle [`Mode`] corresponding to this target.
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        match self {
+            Self::MachineKey(_) => Mode::MachineKey,
+            Self::Secret => Mode::Secret,
+            Self::SignedOnly => Mode::SignedOnly,
+        }
+    }
+
+    /// Borrow as a [`Recipient`] for [`Bundle::create`].
+    #[must_use]
+    pub const fn as_recipient(&self) -> Recipient<'_> {
+        match self {
+            Self::MachineKey(k) => Recipient::MachineKey(k),
+            Self::Secret => Recipient::Secret,
+            Self::SignedOnly => Recipient::SignedOnly,
+        }
+    }
+}
+
 /// The staging parameters an administrator sends in a stage request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageParams {
-    /// Bundle mode.
-    pub mode: Mode,
-    /// Mode A: the target's public key.
-    pub recipient: Option<ExchangeKey>,
+    /// Target mode and (for Mode A) recipient public key.
+    pub target: StageTarget,
     /// When the staged keys expire (Unix seconds).
     pub not_after: u64,
 }
@@ -101,16 +135,16 @@ impl StageParams {
     /// Encode as the `extra` part of a stage request.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let (alg, key) = self
-            .recipient
-            .as_ref()
-            .map_or((0, &[][..]), |k| (k.alg().id(), k.as_bytes()));
-        Writer::new(PARAMS_MAGIC)
-            .u8(self.mode.id())
+        let (alg, key) = match &self.target {
+            StageTarget::MachineKey(k) => (k.alg().id(), k.as_bytes()),
+            StageTarget::Secret | StageTarget::SignedOnly => (0, &[][..]),
+        };
+        let mut w = Writer::new(PARAMS_MAGIC);
+        w.u8(self.target.mode().id())
             .u8(alg)
             .bytes(key)
-            .u64(self.not_after)
-            .finish()
+            .u64(self.not_after);
+        w.finish()
     }
 
     /// Decode.
@@ -126,18 +160,15 @@ impl StageParams {
         let key = r.bytes()?;
         let not_after = r.u64()?;
         r.finish()?;
-        let recipient = match (mode, key.is_empty()) {
-            (Mode::MachineKey, false) => Some(ExchangeKey::from_bytes(KemAlg::from_id(alg)?, key)?),
-            (Mode::MachineKey, true) | (_, false) => {
-                return Err(Error::Malformed("stage parameters"));
+        let target = match (mode, key.is_empty()) {
+            (Mode::MachineKey, false) => {
+                StageTarget::MachineKey(ExchangeKey::from_bytes(KemAlg::from_id(alg)?, key)?)
             }
-            (_, true) => None,
+            (Mode::Secret, true) => StageTarget::Secret,
+            (Mode::SignedOnly, true) => StageTarget::SignedOnly,
+            _ => return Err(Error::Malformed("stage parameters")),
         };
-        Ok(Self {
-            mode,
-            recipient,
-            not_after,
-        })
+        Ok(Self { target, not_after })
     }
 }
 
@@ -204,7 +235,53 @@ impl Bundle {
             Recipient::Secret => (Mode::Secret, [0; 32], alg),
             Recipient::SignedOnly => (Mode::SignedOnly, [0; 32], alg),
         };
-        let mut bundle = Self {
+        let signer = *keys.signing.public().thumbprint().as_bytes();
+        let header_bytes = {
+            let mut w = Writer::new(HEADER_MAGIC);
+            w.u8(mode.id())
+                .u8(alg.id())
+                .str(&enrollment.config.realm)
+                .str(&fqdn)
+                .fixed(&id)
+                .u64(iat)
+                .u64(not_after)
+                .fixed(&recipient_thp)
+                .fixed(&signer);
+            w.finish()
+        };
+        let payload = enrollment.to_bytes()?;
+        let mut secret = None;
+        let mut ciphertext = Box::default();
+        let derive_bundle_key =
+            |ikm: &[u8], ct: &[u8], purpose: &str| -> Result<primitives::OneShotKey> {
+                let hash = alg.hash();
+                let t =
+                    primitives::digest(hash, &[&header_bytes, &primitives::digest(hash, &[ct])?])?;
+                Ok(DOMAIN.derive_one_shot_key(hash, &[ikm], purpose, &[&t])?)
+            };
+        let sealed: Box<[u8]> = match recipient {
+            Recipient::MachineKey(k) => {
+                let (ct, ss) = k.encapsulate()?;
+                let key = derive_bundle_key(ss.as_ref(), &ct, "bundle")?;
+                ciphertext = ct.into();
+                key.seal(payload.as_ref())?.into()
+            }
+            Recipient::Secret => {
+                let s = tang_pqc::primitives::random_secret(32)?;
+                let key = derive_bundle_key(s.as_ref(), &[], "bundle-secret")?;
+                secret = Some(Secret::new(tang_pqc::b64::encode(s.as_ref()).as_bytes()));
+                key.seal(payload.as_ref())?.into()
+            }
+            Recipient::SignedOnly => payload.as_ref().into(),
+        };
+        let unsigned = DelegatedSig::unsigned(&keys.signing, delegation);
+        let mut w = Writer::new(MAGIC);
+        w.fixed(&header_bytes[5..])
+            .bytes(&ciphertext)
+            .bytes(&sealed);
+        unsigned.write_signed(&mut w);
+        let sig = unsigned.sign(&keys.signing, SIGNATURE_CONTEXT, &w.finish())?;
+        let bundle = Self {
             mode,
             alg,
             realm: enrollment.config.realm.clone(),
@@ -213,30 +290,11 @@ impl Bundle {
             iat,
             not_after,
             recipient: recipient_thp,
-            signer: *keys.signing.public().thumbprint().as_bytes(),
-            ciphertext: Box::default(),
-            sealed: Box::default(),
-            sig: DelegatedSig::new(&keys.signing, delegation),
+            signer,
+            ciphertext,
+            sealed,
+            sig,
         };
-        let payload = enrollment.to_bytes()?;
-        let mut secret = None;
-        bundle.sealed = match recipient {
-            Recipient::MachineKey(k) => {
-                let (ct, ss) = k.encapsulate()?;
-                bundle.ciphertext = ct.into();
-                let key = bundle.key(ss.as_ref(), "bundle")?;
-                primitives::seal(key.as_ref(), payload.as_ref())?.into()
-            }
-            Recipient::Secret => {
-                let s = tang_pqc::primitives::random_secret(32)?;
-                let key = bundle.key(s.as_ref(), "bundle-secret")?;
-                secret = Some(Secret::new(tang_pqc::b64::encode(s.as_ref()).as_bytes()));
-                primitives::seal(key.as_ref(), payload.as_ref())?.into()
-            }
-            Recipient::SignedOnly => payload.as_ref().into(),
-        };
-        let signed = bundle.signed_part();
-        bundle.sig.sign(&keys.signing, SIGNATURE_CONTEXT, &signed)?;
         Ok((bundle, secret))
     }
 
@@ -423,8 +481,8 @@ impl VerifiedBundle {
                     return Err(Error::WrongRecipient);
                 }
                 let ss = k.decapsulate(&b.ciphertext)?;
-                let key = b.key(ss.as_ref(), "bundle")?;
-                primitives::open(key.as_ref(), &b.sealed).map_err(|_| Error::WrongRecipient)?
+                let key = primitives::OneShotKey::try_new(b.key(ss.as_ref(), "bundle")?)?;
+                key.open(&b.sealed).map_err(|_| Error::WrongRecipient)?
             }
             (Mode::Secret, Opener::Secret(s)) => {
                 let s = SecretBuf::new(
@@ -433,8 +491,8 @@ impl VerifiedBundle {
                     )
                     .map_err(|_| Error::WrongRecipient)?,
                 );
-                let key = b.key(s.as_ref(), "bundle-secret")?;
-                primitives::open(key.as_ref(), &b.sealed).map_err(|_| Error::WrongRecipient)?
+                let key = primitives::OneShotKey::try_new(b.key(s.as_ref(), "bundle-secret")?)?;
+                key.open(&b.sealed).map_err(|_| Error::WrongRecipient)?
             }
             (Mode::SignedOnly, Opener::InsecureSignedOnly) => SecretBuf::from_slice(&b.sealed),
             (Mode::SignedOnly, _) => return Err(Error::Insecure("a signed-only bundle")),
@@ -675,22 +733,17 @@ mod tests {
     fn stage_params_round_trip() {
         let k = ExchangeKeyPair::generate(KemAlg::MlKem768).unwrap();
         let p = StageParams {
-            mode: Mode::MachineKey,
-            recipient: Some(k.public().clone()),
+            target: StageTarget::MachineKey(k.public().clone()),
             not_after: 42,
         };
         assert_eq!(StageParams::from_bytes(&p.to_bytes()).unwrap(), p);
         let p = StageParams {
-            mode: Mode::Secret,
-            recipient: None,
+            target: StageTarget::Secret,
             not_after: 42,
         };
         assert_eq!(StageParams::from_bytes(&p.to_bytes()).unwrap(), p);
-        let bad = StageParams {
-            mode: Mode::MachineKey,
-            recipient: None,
-            not_after: 1,
-        };
-        assert!(StageParams::from_bytes(&bad.to_bytes()).is_err());
+        let mut w = Writer::new(PARAMS_MAGIC);
+        w.u8(Mode::MachineKey.id()).u8(0).bytes(&[]).u64(1);
+        assert!(StageParams::from_bytes(&w.finish()).is_err());
     }
 }
