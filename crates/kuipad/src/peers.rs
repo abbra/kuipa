@@ -478,16 +478,11 @@ pub(crate) struct Exchange {
     topology: Mutex<Topology>,
     /// Peers' own delegations from authenticated syncs.
     attested: Mutex<BTreeMap<String, Delegation>>,
-    /// The anchor epoch log (§4.8).
-    epoch: Mutex<Vec<SignedEpoch>>,
-    /// The log of another server disagrees with ours at a sequence both
-    /// have: appending is paused until the two are reconciled.
-    forked: AtomicBool,
+    /// The anchor epoch log and its lifecycle state (§4.8), kept under one
+    /// lock so `Forked` and `Settling` are mutually exclusive by construction.
+    epoch: Mutex<EpochLog>,
     /// Whether the directory has listed the IPA servers at least once.
     members_known: AtomicBool,
-    /// The contents the next epoch entry would carry and when they
-    /// were first seen: minting waits for a full round of stability.
-    settling: Mutex<Option<(kuipa_enroll::epoch::EpochHead, Instant)>>,
     changed: Notify,
     repair_trigger: Notify,
     repair_permits: tokio::sync::Semaphore,
@@ -603,7 +598,7 @@ impl Peers {
         loaded.rebase_generations(&exchange.clock);
         exchange.state = Arc::new(RwLock::new(loaded));
         let chain = exchange.store.epoch()?;
-        exchange.epoch = Mutex::new(chain.clone());
+        exchange.epoch = Mutex::new(EpochLog::new(chain.clone()));
         let (state, clock) = (exchange.state.clone(), exchange.clock.clone());
         let exchange = Arc::new(exchange);
         exchange.server.publish_epoch(chain);
@@ -1087,21 +1082,21 @@ impl Peers {
             .collect::<std::result::Result<_, _>>()?;
         let mut gap = false;
         if !theirs.is_empty() {
-            let mut chain = lock(&x.epoch);
-            let (merged, outcome) = merge_chain(&x.settings.realm, &x.policy, &chain, &theirs);
-            if merged != *chain {
+            let mut log = lock(&x.epoch);
+            let (merged, outcome) = merge_chain(&x.settings.realm, &x.policy, &log.chain, &theirs);
+            if merged != log.chain {
                 // Store before committing in memory: an unstored log is
                 // not a record, and a failed write then retries next
                 // round instead of advertising from memory alone.
                 x.store.store_epoch(&merged).map_err(failed)?;
-                *chain = merged;
-                x.server.publish_epoch(chain.clone());
+                log.chain = merged;
+                x.server.publish_epoch(log.chain.clone());
                 x.changed.notify_one();
             }
-            drop(chain);
             match outcome {
                 Merge::Conflict => {
-                    if !x.forked.swap(true, Ordering::Relaxed) {
+                    if !matches!(log.lifecycle, EpochLifecycle::Forked) {
+                        log.lifecycle = EpochLifecycle::Forked;
                         tracing::warn!(
                             "anchor exchange: {}'s anchor log disagrees with ours at a sequence both have; this server will not extend its own until they are reconciled",
                             sync.sender
@@ -1120,8 +1115,8 @@ impl Peers {
                 .ok_or("missing anchor log window")?
                 .statement()?;
             x.catch_up(&sync.sender).await?;
-            let chain = lock(&x.epoch);
-            let found = chain.iter().find_map(|entry| {
+            let log = lock(&x.epoch);
+            let found = log.chain.iter().find_map(|entry| {
                 entry
                     .statement()
                     .ok()
@@ -1182,10 +1177,10 @@ impl Replica<str> for Peers {
 
     async fn admit(&self, _peer: &str, entries: Vec<WireEntry>) -> Result<(), RepairError> {
         let clock = GenerationClock::new();
-        let mut inbound = AnchorState::default();
+        let mut inbound = anchors::UnverifiedAnchorState::default();
         for e in &entries {
-            let part = AnchorState::from_bytes(&e.0).map_err(to_entry)?;
-            agirru_crdt::Merge::merge(&mut inbound, &part, &clock);
+            let part = anchors::UnverifiedAnchorState::from_bytes(&e.0).map_err(to_entry)?;
+            inbound.merge_unverified(&part, &clock);
         }
         self.admit_inbound(inbound).await
     }
@@ -1231,7 +1226,7 @@ impl SnapshotReplica<str> for Peers {
     }
 
     async fn admit_snapshot(&self, _peer: &str, bytes: Vec<u8>) -> Result<(), RepairError> {
-        let inbound = AnchorState::from_bytes(&bytes).map_err(to_entry)?;
+        let inbound = anchors::UnverifiedAnchorState::from_bytes(&bytes).map_err(to_entry)?;
         self.admit_inbound(inbound).await
     }
 }
@@ -1239,9 +1234,12 @@ impl SnapshotReplica<str> for Peers {
 impl Peers {
     /// Admit what a peer sent and merge it durably, waking the maintenance
     /// loop when it changed the state.
-    async fn admit_inbound(&self, mut inbound: AnchorState) -> Result<(), RepairError> {
-        self.exchange.filter_inbound(&mut inbound).await;
-        let changed = self.durable.merge(&inbound).await.into_result();
+    async fn admit_inbound(
+        &self,
+        inbound: anchors::UnverifiedAnchorState,
+    ) -> Result<(), RepairError> {
+        let admitted = self.exchange.filter_inbound(inbound).await;
+        let changed = self.durable.merge(&admitted).await.into_result();
         if changed.map_err(to_storage)?.is_some() {
             self.exchange.changed.notify_one();
         }
@@ -1273,10 +1271,8 @@ impl Exchange {
             state: Arc::new(RwLock::new(AnchorState::default())),
             clock: GenerationClock::new(),
             attested: Mutex::new(BTreeMap::new()),
-            epoch: Mutex::new(Vec::new()),
-            forked: AtomicBool::new(false),
+            epoch: Mutex::new(EpochLog::new(Vec::new())),
             members_known: AtomicBool::new(false),
-            settling: Mutex::new(None),
             changed: Notify::new(),
             repair_trigger: Notify::new(),
             repair_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_REPAIRS),
@@ -1504,7 +1500,7 @@ impl Exchange {
 
     /// A bounded tail window of the chain, encoded for the wire (§4.8).
     fn epoch_bytes(&self) -> Result<Vec<Vec<u8>>, Error> {
-        epoch_window(&lock(&self.epoch))
+        epoch_window(&lock(&self.epoch).chain)
     }
 
     /// §4.8: our sync window left a gap for this peer: page the
@@ -1512,6 +1508,7 @@ impl Exchange {
     /// storing each page before publishing it.
     async fn catch_up(&self, peer: &str) -> Result<(), Error> {
         let (mut seq, mut head) = lock(&self.epoch)
+            .chain
             .last()
             .and_then(|t| t.statement().ok())
             .map_or((0, epoch::GENESIS), |t| {
@@ -1553,13 +1550,13 @@ impl Exchange {
 
 fn store_epoch_page(
     store: &KeyStore,
-    current: &Mutex<Vec<SignedEpoch>>,
+    current: &Mutex<EpochLog>,
     expected: (u64, epoch::EpochHead),
     entries: Vec<SignedEpoch>,
     publish: impl FnOnce(Vec<SignedEpoch>),
 ) -> Result<(), Error> {
-    let mut current = lock(current);
-    let actual = match current.last() {
+    let mut log = lock(current);
+    let actual = match log.chain.last() {
         Some(last) => {
             let statement = last.statement()?;
             (statement.seq(), statement.head()?)
@@ -1569,10 +1566,10 @@ fn store_epoch_page(
     if actual != expected {
         return Err("anchor log changed during catch-up".into());
     }
-    let mut candidate = current.clone();
+    let mut candidate = log.chain.clone();
     candidate.extend(entries);
     store.store_epoch(&candidate)?;
-    current.clone_from(&candidate);
+    log.chain.clone_from(&candidate);
     publish(candidate);
     Ok(())
 }
@@ -1600,11 +1597,41 @@ impl Storage<AnchorState> for Exchange {
     }
 }
 
+/// Lifecycle state of the local anchor epoch log.
+enum EpochLifecycle {
+    /// No pending change; ready to observe a new candidate.
+    Idle,
+    /// A candidate entry has been observed and is waiting a full exchange round
+    /// before minting.
+    Settling {
+        candidate: kuipa_enroll::epoch::EpochHead,
+        since: Instant,
+    },
+    /// Another server's log disagrees at a shared sequence; minting is paused
+    /// until reconciled.
+    Forked,
+}
+
+/// The anchor epoch log and its lifecycle state under one lock.
+struct EpochLog {
+    chain: Vec<SignedEpoch>,
+    lifecycle: EpochLifecycle,
+}
+
+impl EpochLog {
+    fn new(chain: Vec<SignedEpoch>) -> Self {
+        Self {
+            chain,
+            lifecycle: EpochLifecycle::Idle,
+        }
+    }
+}
+
 impl Exchange {
     /// Keep only entries of `inbound` that check against the keys received
     /// and known, for members, and no vouch by this server's own anchor: it
     /// is the only source of those.
-    async fn filter_inbound(&self, inbound: &mut AnchorState) {
+    async fn filter_inbound(&self, inbound: anchors::UnverifiedAnchorState) -> AnchorState {
         let local = self.state.read().await.clone();
         inbound.admit(
             &local,
@@ -1613,7 +1640,7 @@ impl Exchange {
             &self.settings.realm,
             &self.policy,
             now(),
-        );
+        )
     }
 }
 
@@ -1630,10 +1657,10 @@ fn mint_epoch(
     trusted: &[Thumbprint],
     successions: &[SignedSuccession],
 ) -> Result<(), Error> {
-    if x.forked.load(Ordering::Relaxed) {
+    let mut log = lock(&x.epoch);
+    if matches!(log.lifecycle, EpochLifecycle::Forked) {
         return Ok(()); // handle() said why; reconciling is an operator's job
     }
-    let mut chain = lock(&x.epoch);
     // A server with no log must not start its own history from only its own
     // anchor while other servers exist: theirs differs, the logs conflict and
     // neither server extends them again.  Servers that start together reach
@@ -1642,13 +1669,13 @@ fn mint_epoch(
     // with membership unknown, or fewer trusted anchors than members, wait.
     // shortcut: a member without the anchor role keeps this server waiting;
     // upgrade when anchorless servers are supported.
-    if chain.is_empty()
+    if log.chain.is_empty()
         && ((x.settings.discover && !x.members_known.load(Ordering::Relaxed))
             || trusted.len() < x.members().len())
     {
         return Ok(());
     }
-    let current = chain.last().and_then(|e| e.statement().ok());
+    let current = log.chain.last().and_then(|e| e.statement().ok());
     let prev = match current.as_ref() {
         None => epoch::GENESIS,
         Some(last) => last.head()?,
@@ -1665,7 +1692,7 @@ fn mint_epoch(
         .as_ref()
         .is_none_or(|s| s.anchors() != entry.anchors() || s.successions() != entry.successions());
     if !fresh {
-        *lock(&x.settling) = None;
+        log.lifecycle = EpochLifecycle::Idle;
         return Ok(());
     }
     // Mint only once the state an entry would carry has stood unchanged
@@ -1673,15 +1700,16 @@ fn mint_epoch(
     // at different moments then extend the same entry, not divergent
     // ones that neither can rejoin.
     let head = entry.head()?;
-    let seen = {
-        let mut settling = lock(&x.settling);
-        match settling.as_ref() {
-            Some((h, t)) if *h == head => Some(*t),
-            _ => {
-                *settling = Some((head, Instant::now()));
-                None
-            }
+    let seen = match log.lifecycle {
+        EpochLifecycle::Settling { candidate, since } if candidate == head => Some(since),
+        EpochLifecycle::Idle | EpochLifecycle::Settling { .. } => {
+            log.lifecycle = EpochLifecycle::Settling {
+                candidate: head,
+                since: Instant::now(),
+            };
+            None
         }
+        EpochLifecycle::Forked => return Ok(()),
     };
     let Some(seen) = seen else {
         return Ok(());
@@ -1690,14 +1718,14 @@ fn mint_epoch(
         return Ok(());
     }
     tracing::info!("anchor exchange: recording anchor epoch {}", seq + 1);
-    let mut candidate = chain.clone();
+    let mut candidate = log.chain.clone();
     candidate.push(SignedEpoch::issue(anchor, &entry)?);
     // Store before committing in memory: a log that was not written
     // down is not a record, and a failed write then retries next
     // round rather than being advertised from memory alone.
     x.store.store_epoch(&candidate)?;
-    chain.clone_from(&candidate);
-    *lock(&x.settling) = None;
+    log.chain.clone_from(&candidate);
+    log.lifecycle = EpochLifecycle::Idle;
     x.server.publish_epoch(candidate);
     Ok(())
 }
@@ -1737,10 +1765,11 @@ fn merge_chain(
     let mut window: Vec<(u64, AnchorEpoch, &SignedEpoch)> = Vec::new();
     let mut expect = None; // (next sequence, head the next entry must name)
     for signed in theirs {
-        let Ok(epoch) = signed.statement() else {
+        let Ok(verified) = signed.verify(policy) else {
             return (ours.to_vec(), Merge::Invalid);
         };
-        if epoch.realm() != realm || !signed.verify(&epoch, policy).is_ok_and(|v| !v.is_empty()) {
+        let epoch = verified.epoch().clone();
+        if epoch.realm() != realm || verified.signers().is_empty() {
             return (ours.to_vec(), Merge::Invalid);
         }
         if let Some((seq, head)) = expect
@@ -2111,7 +2140,7 @@ mod tests {
         for e in &push {
             agirru_crdt::Merge::merge(
                 &mut back,
-                &AnchorState::from_bytes(&e.0).unwrap(),
+                &AnchorState::from_trusted_bytes(&e.0).unwrap(),
                 &GenerationClock::new(),
             );
         }
@@ -2419,7 +2448,7 @@ mod tests {
         for e in &entries {
             agirru_crdt::Merge::merge(
                 &mut got,
-                &AnchorState::from_bytes(&e.0).unwrap(),
+                &AnchorState::from_trusted_bytes(&e.0).unwrap(),
                 &GenerationClock::new(),
             );
         }
@@ -2756,7 +2785,7 @@ mod tests {
         exchange.catch_up("peer").await.unwrap();
         let stored_after_restart = KeyStore::new(dir).epoch().unwrap();
         assert_eq!(*lock(requested), vec![0, 1, 2]);
-        assert_eq!(*lock(&exchange.epoch), *lock(pages));
+        assert_eq!(lock(&exchange.epoch).chain, *lock(pages));
         assert_eq!(stored_after_restart, *lock(pages));
         assert_eq!(server.epoch_head(), Some((2, head_of(&second))));
         let remote_third = epoch_at(head_of(&second), 3, &[anchor]);
@@ -2801,7 +2830,7 @@ mod tests {
             "a page fetched against an old head must be rejected"
         );
         let expected = vec![first, second, local_third.clone()];
-        assert_eq!(*lock(&exchange.epoch), expected);
+        assert_eq!(lock(&exchange.epoch).chain, expected);
         assert_eq!(KeyStore::new(dir).epoch().unwrap(), expected);
         assert_eq!(server.epoch_head(), Some((3, head_of(&local_third))));
     }
@@ -3234,7 +3263,7 @@ mod tests {
         let anchor = SigningKey::generate_preferred().unwrap();
         let first = epoch_at(kuipa_enroll::epoch::GENESIS, 1, &[&anchor]);
         let second = epoch_at(head_of(&first), 2, &[&anchor]);
-        let state = Mutex::new(Vec::new());
+        let state = Mutex::new(EpochLog::new(Vec::new()));
         let mut published = Vec::new();
         let genesis = (0, epoch::GENESIS);
         let missing = KeyStore::new(dir.join("missing"));
@@ -3245,7 +3274,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            lock(&state).is_empty(),
+            lock(&state).chain.is_empty(),
             "failed writes must not change memory"
         );
         store_epoch_page(&store, &state, genesis, vec![first.clone()], |chain| {
@@ -3267,7 +3296,7 @@ mod tests {
         )
         .unwrap();
         let stored = store.epoch().unwrap();
-        let memory = lock(&state).clone();
+        let memory = lock(&state).chain.clone();
         std::fs::remove_dir_all(&dir).unwrap();
         let expected = vec![first, second];
         assert_eq!(memory, expected, "each page must advance the shared chain");
@@ -3295,9 +3324,8 @@ mod tests {
             "the window continues ours"
         );
         assert_eq!(merged.len(), 2, "the longer window is adopted");
-        let ep = merged[0].statement().unwrap();
         assert_eq!(
-            merged[0].verify(&ep, &Policy::default()).unwrap(),
+            *merged[0].verify(&Policy::default()).unwrap().signers(),
             [a.public().thumbprint(), b.public().thumbprint()]
                 .into_iter()
                 .copied()
@@ -3318,8 +3346,14 @@ mod tests {
         let (merged, outcome) = merge_chain("R", &Policy::default(), &ours, &theirs);
         assert!(matches!(outcome, Merge::Kept), "nothing past our head");
         assert_eq!(merged.len(), 2, "our longer chain stays");
-        let ep = merged[0].statement().unwrap();
-        assert_eq!(merged[0].verify(&ep, &Policy::default()).unwrap().len(), 2);
+        assert_eq!(
+            merged[0]
+                .verify(&Policy::default())
+                .unwrap()
+                .signers()
+                .len(),
+            2
+        );
     }
 
     #[test]
