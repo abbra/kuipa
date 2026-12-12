@@ -59,6 +59,26 @@ const MAX_RECORD: usize = tlog::MAX_BODY + 128;
 /// Largest opening record: the event, its subject and the fixed fields.
 const MAX_OPENING: usize = 2 * tlog::MAX_BODY + 128;
 
+/// How [`FileLedger`] schedules signed head publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadSchedule {
+    /// Publish every append immediately (for tests and the playground).
+    Immediate,
+    /// Publish once per non-zero period of seconds.
+    Periodic(std::num::NonZeroU64),
+}
+
+impl HeadSchedule {
+    /// Convert a `Duration` (zero means [`Self::Immediate`]).
+    #[must_use]
+    pub const fn from_duration(d: Duration) -> Self {
+        match std::num::NonZeroU64::new(d.as_secs()) {
+            Some(secs) => Self::Periodic(secs),
+            None => Self::Immediate,
+        }
+    }
+}
+
 /// A server's log on disk.
 #[derive(Debug)]
 pub struct FileLedger {
@@ -67,7 +87,7 @@ pub struct FileLedger {
     path: PathBuf,
     openings_dir: PathBuf,
     witnesses: Vec<VerifyingKey>,
-    head_interval: Duration,
+    head_schedule: HeadSchedule,
     retention_months: u32,
     inner: Mutex<Inner>,
 }
@@ -139,7 +159,7 @@ impl FileLedger {
             path,
             openings_dir,
             witnesses: Vec::new(),
-            head_interval: HEAD_INTERVAL,
+            head_schedule: HeadSchedule::from_duration(HEAD_INTERVAL),
             retention_months: RETENTION_MONTHS,
             inner: Mutex::new(Inner {
                 log,
@@ -162,7 +182,14 @@ impl FileLedger {
     /// once, for tests and the playground; a real server should not.
     #[must_use]
     pub fn with_head_interval(mut self, interval: Duration) -> Self {
-        self.head_interval = interval;
+        self.head_schedule = HeadSchedule::from_duration(interval);
+        self
+    }
+
+    /// Set the head publication schedule explicitly.
+    #[must_use]
+    pub fn with_head_schedule(mut self, schedule: HeadSchedule) -> Self {
+        self.head_schedule = schedule;
         self
     }
 
@@ -192,10 +219,9 @@ impl FileLedger {
     /// How many leaves the public routes show: those under the head being
     /// published.
     fn published(&self, inner: &Inner) -> u64 {
-        if self.head_interval.is_zero() {
-            inner.log.size()
-        } else {
-            inner.head.as_ref().map_or(0, |(h, _)| h.head.size)
+        match self.head_schedule {
+            HeadSchedule::Immediate => inner.log.size(),
+            HeadSchedule::Periodic(_) => inner.head.as_ref().map_or(0, |(h, _)| h.head.size),
         }
     }
 
@@ -376,22 +402,26 @@ impl Ledger for FileLedger {
             .into());
         }
         let mut inner = self.inner();
-        let interval = self.head_interval.as_secs();
         // The period to publish a new head for, if the one being published
         // is not this period's, and the size it covers.
-        let (period, size) = if let Some(period) = now.checked_div(interval) {
-            let current = inner.head.as_ref().is_some_and(|(_, p)| *p == period);
-            (
-                (!current).then_some(period),
-                size_before(&inner, period * interval),
-            )
-        } else {
-            // No schedule: every append, and an hourly re-signing.
-            let fresh = inner.head.as_ref().is_some_and(|(h, _)| {
-                h.head.size == inner.log.size()
-                    && now.saturating_sub(h.head.time) < HEAD_INTERVAL.as_secs()
-            });
-            ((!fresh).then_some(0), inner.log.size())
+        let (period, size) = match self.head_schedule {
+            HeadSchedule::Periodic(interval) => {
+                let interval = interval.get();
+                let period = now / interval;
+                let current = inner.head.as_ref().is_some_and(|(_, p)| *p == period);
+                (
+                    (!current).then_some(period),
+                    size_before(&inner, period * interval),
+                )
+            }
+            HeadSchedule::Immediate => {
+                // No schedule: every append, and an hourly re-signing.
+                let fresh = inner.head.as_ref().is_some_and(|(h, _)| {
+                    h.head.size == inner.log.size()
+                        && now.saturating_sub(h.head.time) < HEAD_INTERVAL.as_secs()
+                });
+                ((!fresh).then_some(0), inner.log.size())
+            }
         };
         if let Some(period) = period {
             inner.head = match usize::try_from(size)? {
