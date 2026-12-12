@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use kuipa_enroll::keytab::Enctype;
 use kuipa_enroll::realm::{KdcProxy, ProxyCa, RealmInfo, TrustedRealm};
@@ -246,7 +245,7 @@ impl Config {
     /// # Errors
     ///
     /// A namespace label that is not one of §18.1's.
-    pub fn keys_service(&self) -> Result<Option<Arc<crate::keys::Keys>>, Error> {
+    pub fn keys_service(&self) -> Result<Option<crate::keys::LocalKeys>, Error> {
         let Some(cfg) = &self.keys else {
             return Ok(None);
         };
@@ -266,7 +265,7 @@ impl Config {
                 },
             ));
         }
-        Ok(Some(Arc::new(crate::keys::Keys::new(handlers))))
+        Ok(Some(crate::keys::LocalKeys::new(handlers)))
     }
 
     /// The realm metadata this server publishes, listing `servers` and,

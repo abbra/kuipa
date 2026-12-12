@@ -53,8 +53,8 @@ use kuipa_enroll::server::{
 };
 use kuipa_gssapi::{AcceptStep, GssClientCred, GssServerCred};
 use kuipa_ldap::{
-    ALREADY_EXISTS, Auth, LdapConnection, Mod, NO_SUCH_ATTRIBUTE, NO_SUCH_OBJECT, Scope,
-    SearchEntry, Tls, dn_escape, filter_escape,
+    ALREADY_EXISTS, Attr, Auth, LdapConnection, Mod, NO_SUCH_ATTRIBUTE, NO_SUCH_OBJECT, Scope,
+    SearchEntry, Tls, Unbound, dn_escape, filter_escape,
 };
 use native_ossl::util::SecretBuf;
 
@@ -171,8 +171,8 @@ pub struct LdapDirectory {
     /// The enctypes the realm allows, strongest first.
     enctypes: Vec<Enctype>,
     server_cred: GssServerCred,
-    /// The `keys` operation's handlers (§18.5), if the daemon serves it.
-    keys: Option<std::sync::Arc<crate::keys::Keys>>,
+    /// The `keys` operation's backend (§18.5), if the daemon serves it.
+    keys: Option<std::sync::Arc<crate::keys::KeysBackend>>,
     /// Serialises use of the daemon's initiator ccache.
     initiator: std::sync::Mutex<()>,
 }
@@ -229,8 +229,8 @@ impl LdapDirectory {
         })
     }
 
-    /// Serve the `keys` operation through `handlers` (§18.5).
-    pub fn serve_keys(&mut self, keys: std::sync::Arc<crate::keys::Keys>) {
+    /// Serve the `keys` operation through `keys` (§18.5).
+    pub fn serve_keys(&mut self, keys: std::sync::Arc<crate::keys::KeysBackend>) {
         self.keys = Some(keys);
     }
 
@@ -265,7 +265,7 @@ impl LdapDirectory {
             .collect())
     }
 
-    fn connect(&self) -> Result<LdapConnection, DirectoryError> {
+    fn connect(&self) -> Result<LdapConnection<Unbound>, DirectoryError> {
         Ok(LdapConnection::connect(
             &self.cfg.ldap_uri,
             Tls::Off,
@@ -277,18 +277,17 @@ impl LdapDirectory {
     /// threads; its ccache is private and used by one of them at a time.
     fn service_conn(&self) -> Result<LdapConnection, DirectoryError> {
         let _guard = crate::lock(&self.initiator);
-        let mut conn = self.connect()?;
+        let conn = self.connect()?;
         if self.cfg.gssproxy {
-            conn.bind(&Auth::Gssapi)?;
+            Ok(conn.bind(&Auth::Gssapi)?)
         } else {
             let cred = GssClientCred::from_client_keytab(
                 &self.cfg.keytab,
                 Some(&self.cfg.principal),
                 Some("MEMORY:kuipad-service"),
             )?;
-            conn.bind_with_s4u_cred(&cred)?;
+            Ok(conn.bind_with_s4u_cred(&cred)?)
         }
-        Ok(conn)
     }
 
     /// Accept a one-leg GSS-API token bound to `cb`: the principal, the
@@ -331,11 +330,7 @@ impl LdapDirectory {
         let (caller, derived, delegated) = self.accept_kerberos(token, cb)?;
         let binding = KerberosBinding::new(&derived)?;
         let conn = match delegated {
-            Some(cred) => {
-                let mut conn = self.connect()?;
-                conn.bind_with_s4u_cred(&cred)?;
-                Some(conn)
-            }
+            Some(cred) => Some(self.connect()?.bind_with_s4u_cred(&cred)?),
             None => None,
         };
         Ok((caller, binding, conn))
@@ -349,9 +344,7 @@ impl LdapDirectory {
         } else {
             kuipa_gssapi::impersonate_with_server_cred(&self.server_cred, principal)?
         };
-        let mut conn = self.connect()?;
-        conn.bind_with_s4u_cred(&cred)?;
-        Ok(conn)
+        Ok(self.connect()?.bind_with_s4u_cred(&cred)?)
     }
 
     fn enctypes(&self, requested: &[Enctype]) -> Result<Vec<Enctype>, DirectoryError> {
@@ -647,7 +640,7 @@ impl LdapDirectory {
         dn: &str,
         attrs: &ipa_trust::Attrs,
     ) -> Result<(), DirectoryError> {
-        let added: Vec<_> = attrs.iter().map(|(n, v)| Mod::add(n, v)).collect();
+        let added: Vec<_> = attrs.iter().map(|(n, v)| Attr::new(n, v)).collect();
         match conn.add_s(dn, &added) {
             Err(e) if e.code() == Some(ALREADY_EXISTS) => {}
             r => return Ok(r?),
@@ -701,7 +694,7 @@ impl LdapDirectory {
     ) -> Result<(), DirectoryError> {
         let dn = format!("krbprincipalname={},{tdo_dn}", dn_escape(&p.name));
         let attrs = ipa_trust::principal_attrs(p, &self.cfg.basedn);
-        let added: Vec<_> = attrs.iter().map(|(n, v)| Mod::add(n, v)).collect();
+        let added: Vec<_> = attrs.iter().map(|(n, v)| Attr::new(n, v)).collect();
         match conn.add_s(&dn, &added) {
             Err(e) if e.code() == Some(ALREADY_EXISTS) => {
                 let have =
@@ -883,8 +876,7 @@ impl Directory for LdapDirectory {
         otp: &[u8],
         enctypes: &[Enctype],
     ) -> Result<Keytab, DirectoryError> {
-        let mut conn = self.connect()?;
-        conn.bind(&Auth::Simple {
+        let mut conn = self.connect()?.bind(&Auth::Simple {
             bind_dn: self.host_dn(fqdn),
             password: SecretBuf::from_slice(otp),
         })?;
@@ -1113,7 +1105,7 @@ impl Directory for LdapDirectory {
         principal: &Principal,
         fetch: &kuipa_enroll::keys::KeysFetch,
     ) -> Result<Vec<u8>, DirectoryError> {
-        let Some(keys) = &self.keys else {
+        let Some(crate::keys::KeysBackend::Local(keys)) = self.keys.as_deref() else {
             return Err("the keys operation is not configured".into());
         };
         // The policy check runs against LDAP before any handler does
@@ -1169,10 +1161,10 @@ impl Directory for LdapDirectory {
         cb: &ChannelBinding,
         fetch: &kuipa_enroll::keys::KeysFetch,
     ) -> Result<Option<BrokeredKey>, DirectoryError> {
-        let Some(keys) = self.keys.as_ref().filter(|k| k.has_broker()) else {
+        let Some(crate::keys::KeysBackend::Broker(broker)) = self.keys.as_deref() else {
             return Ok(None);
         };
-        let answer = keys.fetch_via_broker(fetch, token, cb)?;
+        let answer = broker.fetch(fetch, token, cb)?;
         Ok(Some(BrokeredKey {
             principal: answer.principal,
             binding: KerberosBinding::new(&answer.binding)?,
@@ -1321,16 +1313,16 @@ impl Directory for LdapDirectory {
         let values = Self::seal_values(seal)?;
         let id = seal.id.to_string();
         let mut attrs = vec![
-            Mod::add("objectClass", ["top", SEAL_CLASS]),
-            Mod::add("cn", [&id]),
-            Mod::add(SEAL_OWNER_ATTR, [&seal.owner]),
-            Mod::add(SEAL_NAME_ATTR, [&seal.name]),
+            Attr::new("objectClass", ["top", SEAL_CLASS]),
+            Attr::new("cn", [&id]),
+            Attr::new(SEAL_OWNER_ATTR, [&seal.owner]),
+            Attr::new(SEAL_NAME_ATTR, [&seal.name]),
         ];
         attrs.extend(
             values
                 .iter()
                 .filter(|(_, v)| !v.is_empty())
-                .map(|(attr, v)| Mod::add(attr, v)),
+                .map(|(attr, v)| Attr::new(attr, v)),
         );
         self.service_conn()?
             .add_s(&self.seal_dn(&seal.id), &attrs)?;
@@ -1395,9 +1387,9 @@ impl Directory for LdapDirectory {
         self.service_conn()?.add_s(
             &format!("cn={},{}", deposit.id, self.seal_dn(&deposit.seal)),
             &[
-                Mod::add("objectClass", ["top", DEPOSIT_CLASS]),
-                Mod::add("cn", [&deposit.id]),
-                Mod::add(DEPOSIT_ATTR, [&data]),
+                Attr::new("objectClass", ["top", DEPOSIT_CLASS]),
+                Attr::new("cn", [&deposit.id]),
+                Attr::new(DEPOSIT_ATTR, [&data]),
             ],
         )?;
         Ok(())
@@ -1513,9 +1505,9 @@ impl Directory for LdapDirectory {
         self.service_conn()?.add_s(
             &self.release_dn(&request.seal, &request.id),
             &[
-                Mod::add("objectClass", ["top", RELEASE_CLASS]),
-                Mod::add("cn", [&request.id]),
-                Mod::add(RELEASE_REQUEST_ATTR, [&core]),
+                Attr::new("objectClass", ["top", RELEASE_CLASS]),
+                Attr::new("cn", [&request.id]),
+                Attr::new(RELEASE_REQUEST_ATTR, [&core]),
             ],
         )?;
         Ok(())
@@ -1655,12 +1647,12 @@ impl Directory for LdapDirectory {
         let added = conn.add_s(
             &self.spent_dn(&spent),
             &[
-                Mod::add("objectClass", ["top", SPENT_CLASS]),
-                Mod::add("cn", [&spent]),
-                Mod::add(VOUCHER_SPENT_ATTR, [&spent]),
-                Mod::add(SPENT_HOST_ATTR, [fqdn]),
-                Mod::add(SPENT_REDEEMER_ATTR, [redeemer]),
-                Mod::add(LEASE_ATTR, [&expires]),
+                Attr::new("objectClass", ["top", SPENT_CLASS]),
+                Attr::new("cn", [&spent]),
+                Attr::new(VOUCHER_SPENT_ATTR, [&spent]),
+                Attr::new(SPENT_HOST_ATTR, [fqdn]),
+                Attr::new(SPENT_REDEEMER_ATTR, [redeemer]),
+                Attr::new(LEASE_ATTR, [&expires]),
             ],
         );
         match added {
@@ -1703,7 +1695,7 @@ impl Directory for LdapDirectory {
         if let Err(e) = conn.add_s(
             &dn,
             &[
-                Mod::add(
+                Attr::new(
                     "objectClass",
                     [
                         "top",
@@ -1719,20 +1711,20 @@ impl Directory for LdapDirectory {
                         "ieee802device",
                     ],
                 ),
-                Mod::add("fqdn", [fqdn]),
-                Mod::add("cn", [fqdn]),
-                Mod::add("serverHostName", [short]),
-                Mod::add("krbPrincipalName", [&principal]),
-                Mod::add("krbCanonicalName", [&principal]),
-                Mod::add("managedBy", [&dn]),
-                Mod::add("ipaUniqueID", ["autogenerate"]),
-                Mod::add(VOUCHER_SPENT_ATTR, [&spent]),
+                Attr::new("fqdn", [fqdn]),
+                Attr::new("cn", [fqdn]),
+                Attr::new("serverHostName", [short]),
+                Attr::new("krbPrincipalName", [&principal]),
+                Attr::new("krbCanonicalName", [&principal]),
+                Attr::new("managedBy", [&dn]),
+                Attr::new("ipaUniqueID", ["autogenerate"]),
+                Attr::new(VOUCHER_SPENT_ATTR, [&spent]),
             ]
             .into_iter()
             .chain(lease.iter().flat_map(|(expiration, end)| {
                 [
-                    Mod::add("krbPrincipalExpiration", [expiration]),
-                    Mod::add(LEASE_ATTR, [end]),
+                    Attr::new("krbPrincipalExpiration", [expiration]),
+                    Attr::new(LEASE_ATTR, [end]),
                 ]
             }))
             .collect::<Vec<_>>(),
