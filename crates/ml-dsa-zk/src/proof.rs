@@ -62,19 +62,31 @@ struct Opening {
     hidden: Hash,
 }
 
-/// A proof, at the level it was made at.
+/// Typed proof fields parameterized by the level's field `F`, so `u_hash`,
+/// `a0`, and `a1` are guaranteed to have the exact field-element width.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Proof {
-    level: Level,
+struct TypedProof<F: Field> {
     salt: [u8; 32],
     h_com: Hash,
     corrections: Vec<Vec<u8>>,
-    u_hash: Vec<u8>,
+    u_hash: F,
     h_v: Hash,
     d: Vec<u8>,
-    a0: Vec<u8>,
-    a1: Vec<u8>,
+    a0: F,
+    a1: F,
     openings: Vec<Opening>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProofData {
+    L128(TypedProof<Gf>),
+    L256(TypedProof<Gf256>),
+}
+
+/// A proof, at the level it was made at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    data: ProofData,
 }
 
 /// Sizes that follow from the circuit and the level.
@@ -172,25 +184,83 @@ fn gf_challenge<F: Field>(t: &mut Transcript, label: &str) -> Result<F> {
     Ok(F::from_slice(&b))
 }
 
-fn transcript_start(
-    level: Level,
-    circuit: &Circuit,
-    outputs: &[bool],
-    salt: &[u8; 32],
-    h_com: &Hash,
-    corrections: &[Vec<u8>],
-) -> Result<Transcript> {
-    let mut t = Transcript::new(DOMAIN)?;
-    t.absorb("level", &[level.id()])?;
-    t.absorb("circuit", &circuit.digest()?)?;
-    let out: Vec<u8> = outputs.iter().map(|b| u8::from(*b)).collect();
-    t.absorb("outputs", &out)?;
-    t.absorb("salt", salt)?;
-    t.absorb("commitments", h_com)?;
-    for c in corrections {
-        t.absorb("correction", c)?;
+/// Typestate markers for the 5-round Fiat–Shamir schedule shared by prover
+/// and verifier.
+struct Committed;
+struct VoleChecked;
+struct Quicksilver;
+
+struct VoleTranscript<S> {
+    inner: Transcript,
+    _state: std::marker::PhantomData<S>,
+}
+
+impl VoleTranscript<Committed> {
+    fn start(
+        level: Level,
+        circuit: &Circuit,
+        outputs: &[bool],
+        salt: &[u8; 32],
+        h_com: &Hash,
+        corrections: &[Vec<u8>],
+    ) -> Result<Self> {
+        let mut t = Transcript::new(DOMAIN)?;
+        t.absorb("level", &[level.id()])?;
+        t.absorb("circuit", &circuit.digest()?)?;
+        let out: Vec<u8> = outputs.iter().map(|b| u8::from(*b)).collect();
+        t.absorb("outputs", &out)?;
+        t.absorb("salt", salt)?;
+        t.absorb("commitments", h_com)?;
+        for c in corrections {
+            t.absorb("correction", c)?;
+        }
+        Ok(Self {
+            inner: t,
+            _state: std::marker::PhantomData,
+        })
     }
-    Ok(t)
+
+    fn challenge_chi<F: Field>(mut self) -> Result<(F, VoleTranscript<VoleChecked>)> {
+        let chi = gf_challenge(&mut self.inner, "chi")?;
+        Ok((
+            chi,
+            VoleTranscript {
+                inner: self.inner,
+                _state: std::marker::PhantomData,
+            },
+        ))
+    }
+}
+
+impl VoleTranscript<VoleChecked> {
+    fn absorb_vole_and_witness<F: Field>(
+        mut self,
+        u_hash: F,
+        h_v: &Hash,
+        masked: &[u8],
+    ) -> Result<(F, VoleTranscript<Quicksilver>)> {
+        self.inner.absorb("u hash", &u_hash.to_vec())?;
+        self.inner.absorb("column hashes", h_v)?;
+        self.inner.absorb("witness", masked)?;
+        let eta = gf_challenge(&mut self.inner, "eta")?;
+        Ok((
+            eta,
+            VoleTranscript {
+                inner: self.inner,
+                _state: std::marker::PhantomData,
+            },
+        ))
+    }
+}
+
+impl VoleTranscript<Quicksilver> {
+    fn finish_delta<F: Field>(mut self, a0: F, a1: F, tau: usize) -> Result<Vec<u8>> {
+        self.inner.absorb("a0", &a0.to_vec())?;
+        self.inner.absorb("a1", &a1.to_vec())?;
+        let mut delta = vec![0u8; tau];
+        self.inner.challenge("delta", &mut delta)?;
+        Ok(delta)
+    }
 }
 
 /// Prove that `input` makes `circuit`'s outputs what they are, at the
@@ -199,7 +269,7 @@ fn transcript_start(
 ///
 /// # Errors
 ///
-/// [`Error::Malformed`] for a malformed circuit or input, or an
+/// [`Error::Malformed`] for a malformed input, or an
 /// OpenSSL error, also for a policy that cannot be read.
 pub fn prove(circuit: &Circuit, input: &[bool]) -> Result<(Proof, Vec<bool>)> {
     prove_at(Level::from_system()?, circuit, input)
@@ -212,8 +282,24 @@ pub fn prove(circuit: &Circuit, input: &[bool]) -> Result<(Proof, Vec<bool>)> {
 /// As [`prove`].
 pub fn prove_at(level: Level, circuit: &Circuit, input: &[bool]) -> Result<(Proof, Vec<bool>)> {
     match level {
-        Level::L128 => prove_in::<Gf>(level, circuit, input),
-        Level::L256 => prove_in::<Gf256>(level, circuit, input),
+        Level::L128 => {
+            let (typed, outputs) = prove_in::<Gf>(level, circuit, input)?;
+            Ok((
+                Proof {
+                    data: ProofData::L128(typed),
+                },
+                outputs,
+            ))
+        }
+        Level::L256 => {
+            let (typed, outputs) = prove_in::<Gf256>(level, circuit, input)?;
+            Ok((
+                Proof {
+                    data: ProofData::L256(typed),
+                },
+                outputs,
+            ))
+        }
     }
 }
 
@@ -221,8 +307,7 @@ fn prove_in<F: Field>(
     level: Level,
     circuit: &Circuit,
     input: &[bool],
-) -> Result<(Proof, Vec<bool>)> {
-    circuit.check()?;
+) -> Result<(TypedProof<F>, Vec<bool>)> {
     let (wires, outputs) = circuit.evaluate(input)?;
     let layout = Layout::of(level, circuit);
     let tau = layout.tau;
@@ -265,8 +350,8 @@ fn prove_in<F: Field>(
     let vole_u = &us[0];
 
     // 2. The VOLE check's hashes.
-    let mut transcript = transcript_start(level, circuit, &outputs, &salt, &h_com, &corrections)?;
-    let chi: F = gf_challenge(&mut transcript, "chi")?;
+    let transcript = VoleTranscript::start(level, circuit, &outputs, &salt, &h_com, &corrections)?;
+    let (chi, transcript) = transcript.challenge_chi::<F>()?;
     let pw = powers(chi, layout.ell + layout.lambda);
     let u_hash = vole_hash(vole_u, &pw, &layout);
     let col_hashes: Vec<F> = columns.iter().map(|c| vole_hash(c, &pw, &layout)).collect();
@@ -279,32 +364,25 @@ fn prove_in<F: Field>(
             masked[j / 8] |= 1 << (j % 8);
         }
     }
-    transcript.absorb("u hash", &u_hash.to_vec())?;
-    transcript.absorb("column hashes", &h_v)?;
-    transcript.absorb("witness", &masked)?;
-    let eta: F = gf_challenge(&mut transcript, "eta")?;
+    let (eta, transcript) = transcript.absorb_vole_and_witness(u_hash, &h_v, &masked)?;
 
     // 4. QuickSilver over the MACs vⱼ.
     let vole_v: Vec<F> = rows(&columns, layout.l);
     let (a0, a1) = quicksilver_sums(circuit, &witness, &vole_v, vole_u, &layout, eta);
 
     // 5. Δ, and the openings.
-    transcript.absorb("a0", &a0.to_vec())?;
-    transcript.absorb("a1", &a1.to_vec())?;
-    let mut delta = vec![0u8; tau];
-    transcript.challenge("delta", &mut delta)?;
+    let delta = transcript.finish_delta(a0, a1, tau)?;
     let openings = openings(&trees, &salt, &delta)?;
     Ok((
-        Proof {
-            level,
+        TypedProof {
             salt,
             h_com,
             corrections,
-            u_hash: u_hash.to_vec(),
+            u_hash,
             h_v,
             d: masked,
-            a0: a0.to_vec(),
-            a1: a1.to_vec(),
+            a0,
+            a1,
             openings,
         },
         outputs,
@@ -377,15 +455,15 @@ fn quicksilver_sums<F: Field>(
     for gate in circuit.gates() {
         let mac = match *gate {
             Gate::Xor(lhs, rhs) => {
-                let (x, y) = (macs[lhs as usize], macs[rhs as usize]);
+                let (x, y) = (macs[lhs.index()], macs[rhs.index()]);
                 (x.0 ^ y.0, x.1 + y.1)
             }
             Gate::Not(src) => {
-                let x = macs[src as usize];
+                let x = macs[src.index()];
                 (!x.0, x.1)
             }
             Gate::And(lhs, rhs) => {
-                let (x, y) = (macs[lhs as usize], macs[rhs as usize]);
+                let (x, y) = (macs[lhs.index()], macs[rhs.index()]);
                 let fresh = (witness[next], vole_v[next]);
                 next += 1;
                 a0 += weight * (x.1 * y.1);
@@ -397,7 +475,7 @@ fn quicksilver_sums<F: Field>(
         macs.push(mac);
     }
     for out in circuit.outputs() {
-        a1 += weight * macs[*out as usize].1;
+        a1 += weight * macs[out.index()].1;
         weight = weight * eta;
     }
     let (mut mask_value, mut mask_mac) = (F::ZERO, F::ZERO);
@@ -453,49 +531,44 @@ pub fn verify(circuit: &Circuit, outputs: &[bool], proof: &Proof) -> Result<()> 
 ///
 /// As [`verify`].
 pub fn verify_at(minimum: Level, circuit: &Circuit, outputs: &[bool], proof: &Proof) -> Result<()> {
-    if proof.level < minimum {
-        return Err(Error::Weak(proof.level));
+    let level = proof.level();
+    if level < minimum {
+        return Err(Error::Weak(level));
     }
-    match proof.level {
-        Level::L128 => verify_in::<Gf>(circuit, outputs, proof),
-        Level::L256 => verify_in::<Gf256>(circuit, outputs, proof),
+    match &proof.data {
+        ProofData::L128(typed) => verify_in::<Gf>(Level::L128, circuit, outputs, typed),
+        ProofData::L256(typed) => verify_in::<Gf256>(Level::L256, circuit, outputs, typed),
     }
 }
 
-fn verify_in<F: Field>(circuit: &Circuit, outputs: &[bool], proof: &Proof) -> Result<()> {
-    circuit.check()?;
-    let layout = Layout::of(proof.level, circuit);
+fn verify_in<F: Field>(
+    level: Level,
+    circuit: &Circuit,
+    outputs: &[bool],
+    proof: &TypedProof<F>,
+) -> Result<()> {
+    let layout = Layout::of(level, circuit);
     let tau = layout.tau;
-    let fbytes = F::BITS / 8;
     if outputs.len() != circuit.outputs().len()
         || proof.corrections.len() != tau - 1
         || proof.corrections.iter().any(|c| c.len() != layout.lbytes)
         || proof.d.len() != layout.dbytes
         || proof.openings.len() != tau
-        || [&proof.u_hash, &proof.a0, &proof.a1]
-            .iter()
-            .any(|e| e.len() != fbytes)
     {
         return Err(Error::Malformed("proof shape"));
     }
-    let u_hash = F::from_slice(&proof.u_hash);
-    let mut transcript = transcript_start(
-        proof.level,
+    let transcript = VoleTranscript::start(
+        level,
         circuit,
         outputs,
         &proof.salt,
         &proof.h_com,
         &proof.corrections,
     )?;
-    let chi: F = gf_challenge(&mut transcript, "chi")?;
-    transcript.absorb("u hash", &proof.u_hash)?;
-    transcript.absorb("column hashes", &proof.h_v)?;
-    transcript.absorb("witness", &proof.d)?;
-    let eta: F = gf_challenge(&mut transcript, "eta")?;
-    transcript.absorb("a0", &proof.a0)?;
-    transcript.absorb("a1", &proof.a1)?;
-    let mut delta_bytes = vec![0u8; tau];
-    transcript.challenge("delta", &mut delta_bytes)?;
+    let (chi, transcript) = transcript.challenge_chi::<F>()?;
+    let (eta, transcript) =
+        transcript.absorb_vole_and_witness(proof.u_hash, &proof.h_v, &proof.d)?;
+    let delta_bytes = transcript.finish_delta(proof.a0, proof.a1, tau)?;
     let delta = F::from_slice(&delta_bytes);
 
     let (coms, columns) = opened_columns(proof, &layout, &delta_bytes)?;
@@ -510,7 +583,7 @@ fn verify_in<F: Field>(circuit: &Circuit, outputs: &[bool], proof: &Proof) -> Re
     let expected: Vec<F> = columns
         .iter()
         .enumerate()
-        .map(|(c, col)| vole_hash(col, &pw, &layout) + u_hash.times_bit(delta.bit(c)))
+        .map(|(c, col)| vole_hash(col, &pw, &layout) + proof.u_hash.times_bit(delta.bit(c)))
         .collect();
     if column_digest(&expected)? != proof.h_v {
         return Err(Error::Invalid);
@@ -525,8 +598,8 @@ fn verify_in<F: Field>(circuit: &Circuit, outputs: &[bool], proof: &Proof) -> Re
 /// The commitments of the opened leaves, and the columns of Q they fill
 /// in: every leaf but the hidden one, and the hidden leaf's share from the
 /// correction.
-fn opened_columns(
-    proof: &Proof,
+fn opened_columns<F: Field>(
+    proof: &TypedProof<F>,
     layout: &Layout,
     delta_bytes: &[u8],
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
@@ -581,13 +654,13 @@ fn opened_columns(
 fn quicksilver_holds<F: Field>(
     circuit: &Circuit,
     outputs: &[bool],
-    proof: &Proof,
+    proof: &TypedProof<F>,
     layout: &Layout,
     columns: &[Vec<u8>],
     eta: F,
     delta: F,
 ) -> bool {
-    let (a0, a1) = (F::from_slice(&proof.a0), F::from_slice(&proof.a1));
+    let (a0, a1) = (proof.a0, proof.a1);
     let q_rows: Vec<F> = rows(columns, layout.l);
     let mac_key = |col: usize| q_rows[col] + delta.times_bit(bit(&proof.d, col));
     let mut macs: Vec<F> = (0..circuit.inputs() as usize).map(mac_key).collect();
@@ -596,12 +669,12 @@ fn quicksilver_holds<F: Field>(
     let mut weight = eta;
     for gate in circuit.gates() {
         let mac = match *gate {
-            Gate::Xor(a, b) => macs[a as usize] + macs[b as usize],
-            Gate::Not(src) => macs[src as usize] + delta,
+            Gate::Xor(a, b) => macs[a.index()] + macs[b.index()],
+            Gate::Not(src) => macs[src.index()] + delta,
             Gate::And(a, b) => {
                 let fresh = mac_key(next);
                 next += 1;
-                lhs += weight * (macs[a as usize] * macs[b as usize] + fresh * delta);
+                lhs += weight * (macs[a.index()] * macs[b.index()] + fresh * delta);
                 weight = weight * eta;
                 fresh
             }
@@ -609,7 +682,7 @@ fn quicksilver_holds<F: Field>(
         macs.push(mac);
     }
     for (out, value) in circuit.outputs().iter().zip(outputs) {
-        lhs += weight * ((macs[*out as usize] + delta.times_bit(*value)) * delta);
+        lhs += weight * ((macs[out.index()] + delta.times_bit(*value)) * delta);
         weight = weight * eta;
     }
     for power in 0..layout.lambda {
@@ -618,30 +691,21 @@ fn quicksilver_holds<F: Field>(
     lhs == a0 + a1 * delta
 }
 
-impl Proof {
-    /// The level it was made at.
-    #[must_use]
-    pub fn level(&self) -> Level {
-        self.level
-    }
-
-    /// The encoding: `IPZK ‖ 1 ‖ level(1)`, then every field in order, at
-    /// the sizes the circuit and the level fix.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
+impl<F: Field> TypedProof<F> {
+    fn to_bytes(&self, level: Level) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.push(self.level.id());
+        out.push(level.id());
         out.extend_from_slice(&self.salt);
         out.extend_from_slice(&self.h_com);
         for c in &self.corrections {
             out.extend_from_slice(c);
         }
-        out.extend_from_slice(&self.u_hash);
+        out.extend_from_slice(&self.u_hash.to_vec());
         out.extend_from_slice(&self.h_v);
         out.extend_from_slice(&self.d);
-        out.extend_from_slice(&self.a0);
-        out.extend_from_slice(&self.a1);
+        out.extend_from_slice(&self.a0.to_vec());
+        out.extend_from_slice(&self.a1.to_vec());
         for o in &self.openings {
             for s in &o.copath {
                 out.extend_from_slice(s);
@@ -649,6 +713,78 @@ impl Proof {
             out.extend_from_slice(&o.hidden);
         }
         out
+    }
+
+    fn from_payload(layout: &Layout, bytes: &[u8]) -> Result<Self> {
+        let fbytes = F::BITS / 8;
+        let mut at = MAGIC.len() + 1;
+        let mut take = |n: usize| {
+            let s = &bytes[at..at + n];
+            at += n;
+            s
+        };
+        let arr32 = |s: &[u8]| -> [u8; 32] { s.try_into().expect("32 bytes") };
+        let arr64 = |s: &[u8]| -> Hash { s.try_into().expect("64 bytes") };
+        let salt = arr32(take(32));
+        let h_com = arr64(take(64));
+        let corrections: Vec<Vec<u8>> = (0..layout.tau - 1)
+            .map(|_| take(layout.lbytes).to_vec())
+            .collect();
+        let u_hash = F::from_slice(take(fbytes));
+        let h_v = arr64(take(64));
+        let d = take(layout.dbytes).to_vec();
+        let a0 = F::from_slice(take(fbytes));
+        let a1 = F::from_slice(take(fbytes));
+        let openings = (0..layout.tau)
+            .map(|_| {
+                let mut copath = [[0u8; 32]; DEPTH];
+                for s in &mut copath {
+                    *s = arr32(take(32));
+                }
+                Opening {
+                    copath,
+                    hidden: arr64(take(64)),
+                }
+            })
+            .collect();
+        let padded = |v: &[u8], bits: usize| {
+            !bits.is_multiple_of(8) && v.last().is_some_and(|b| b >> (bits % 8) != 0)
+        };
+        if corrections.iter().any(|c| padded(c, layout.l)) || padded(&d, layout.ell) {
+            return Err(Error::Malformed("proof padding"));
+        }
+        Ok(Self {
+            salt,
+            h_com,
+            corrections,
+            u_hash,
+            h_v,
+            d,
+            a0,
+            a1,
+            openings,
+        })
+    }
+}
+
+impl Proof {
+    /// The level it was made at.
+    #[must_use]
+    pub fn level(&self) -> Level {
+        match &self.data {
+            ProofData::L128(_) => Level::L128,
+            ProofData::L256(_) => Level::L256,
+        }
+    }
+
+    /// The encoding: `IPZK ‖ 1 ‖ level(1)`, then every field in order, at
+    /// the sizes the circuit and the level fix.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match &self.data {
+            ProofData::L128(p) => p.to_bytes(Level::L128),
+            ProofData::L256(p) => p.to_bytes(Level::L256),
+        }
     }
 
     /// The encoded size of a proof for `circuit` at `level`.
@@ -688,54 +824,10 @@ impl Proof {
         if bytes.len() != Self::size(level, circuit) {
             return Err(Error::Malformed("proof"));
         }
-        let fbytes = layout.lambda / 8;
-        let mut at = MAGIC.len() + 1;
-        let mut take = |n: usize| {
-            let s = &bytes[at..at + n];
-            at += n;
-            s
+        let data = match level {
+            Level::L128 => ProofData::L128(TypedProof::from_payload(&layout, bytes)?),
+            Level::L256 => ProofData::L256(TypedProof::from_payload(&layout, bytes)?),
         };
-        let arr32 = |s: &[u8]| -> [u8; 32] { s.try_into().expect("32 bytes") };
-        let arr64 = |s: &[u8]| -> Hash { s.try_into().expect("64 bytes") };
-        let salt = arr32(take(32));
-        let h_com = arr64(take(64));
-        let corrections: Vec<Vec<u8>> = (0..layout.tau - 1)
-            .map(|_| take(layout.lbytes).to_vec())
-            .collect();
-        let u_hash = take(fbytes).to_vec();
-        let h_v = arr64(take(64));
-        let d = take(layout.dbytes).to_vec();
-        let a0 = take(fbytes).to_vec();
-        let a1 = take(fbytes).to_vec();
-        let openings = (0..layout.tau)
-            .map(|_| {
-                let mut copath = [[0u8; 32]; DEPTH];
-                for s in &mut copath {
-                    *s = arr32(take(32));
-                }
-                Opening {
-                    copath,
-                    hidden: arr64(take(64)),
-                }
-            })
-            .collect();
-        let padded = |v: &[u8], bits: usize| {
-            !bits.is_multiple_of(8) && v.last().is_some_and(|b| b >> (bits % 8) != 0)
-        };
-        if corrections.iter().any(|c| padded(c, layout.l)) || padded(&d, layout.ell) {
-            return Err(Error::Malformed("proof padding"));
-        }
-        Ok(Self {
-            level,
-            salt,
-            h_com,
-            corrections,
-            u_hash,
-            h_v,
-            d,
-            a0,
-            a1,
-            openings,
-        })
+        Ok(Self { data })
     }
 }

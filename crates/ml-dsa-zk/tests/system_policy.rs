@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ml_dsa_zk::{Circuit, Error, Level, Proof, prove, prove_at, verify};
+use ml_dsa_zk::{Circuit, CircuitBuilder, Error, Level, Proof, prove, prove_at, verify};
 
 const CHILD: &str = "ML_DSA_ZK_POLICY_CHILD";
 const DATA: &str = "ML_DSA_ZK_POLICY_DATA";
@@ -57,10 +57,10 @@ fn under_policy(test: &str, sigalgs: &str, prepare: impl FnOnce(&Path)) -> Optio
 
 /// `x₀ ∧ x₁`.
 fn and() -> Circuit {
-    let mut c = Circuit::new(2);
+    let mut c = CircuitBuilder::new(2);
     let a = c.and(c.input(0), c.input(1));
     c.output(a);
-    c
+    c.build().unwrap()
 }
 
 /// A λ = 128 proof, made under the host's policy.
