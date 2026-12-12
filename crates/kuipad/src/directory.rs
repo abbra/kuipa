@@ -1889,9 +1889,10 @@ impl Directory for LdapDirectory {
         partner: &kuipa_enroll::realm::TrustedRealm,
     ) -> Result<(), DirectoryError> {
         let mut conn = self.service_conn()?;
-        self.update_or_add(&mut conn, partner)?;
         // A refresh may have learned the partner's domain SID: FreeIPA
         // reads it from the TDO, which a trust made without it lacks.
+        // The TDO goes first: the partner record is what a later refresh
+        // compares against, so a failure here leaves the change to retry.
         if let Some(sid) = &partner.sid {
             let tdo_dn = format!(
                 "cn={},cn=ad,cn=trusts,{}",
@@ -1903,7 +1904,7 @@ impl Directory for LdapDirectory {
                 r => r?,
             }
         }
-        Ok(())
+        self.update_or_add(&mut conn, partner)
     }
 
     fn domain_sid(&self) -> Result<Option<String>, DirectoryError> {
