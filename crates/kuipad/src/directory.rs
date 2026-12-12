@@ -155,6 +155,16 @@ const INVITATION_ATTR: &str = "ipaKUTrustInvitation";
 /// Trusted realms, JSON (new schema).
 const TRUSTED_ATTR: &str = "ipaKUTrustedRealm";
 
+fn domain_level_from(entries: &[SearchEntry]) -> Result<u32, DirectoryError> {
+    let [entry] = entries else {
+        return Err("IPA domain level entry is unavailable".into());
+    };
+    let [value] = entry.values("ipaDomainLevel") else {
+        return Err("IPA domain level is unavailable or ambiguous".into());
+    };
+    value.parse().map_err(|_| "invalid IPA domain level".into())
+}
+
 /// The LDAP-backed directory.
 pub struct LdapDirectory {
     cfg: crate::config::Config,
@@ -838,6 +848,16 @@ impl LdapDirectory {
 }
 
 impl Directory for LdapDirectory {
+    fn domain_level(&self) -> Result<u32, DirectoryError> {
+        let entries = self.service_conn()?.search(
+            &format!("cn=Domain Level,cn=ipa,cn=etc,{}", self.cfg.basedn),
+            Scope::Base,
+            "(objectClass=*)",
+            &["ipaDomainLevel"],
+        )?;
+        domain_level_from(&entries)
+    }
+
     fn join_with_otp(
         &self,
         fqdn: &str,
@@ -2009,4 +2029,24 @@ fn master_of(dn: &str, base: &str) -> Option<String> {
     let master_rdn = rest.rsplit(',').next()?;
     let value = master_rdn.strip_prefix("cn=")?;
     Some(value.to_owned())
+}
+
+#[cfg(test)]
+mod domain_level_tests {
+    use super::*;
+
+    #[test]
+    fn directory_level_requires_one_valid_value() {
+        let mut entry = SearchEntry::default();
+        assert!(domain_level_from(&[]).is_err());
+        assert!(domain_level_from(std::slice::from_ref(&entry)).is_err());
+        entry.attrs.insert("ipadomainlevel".into(), vec!["1".into()]);
+        assert_eq!(domain_level_from(std::slice::from_ref(&entry)).unwrap(), 1);
+        entry.attrs.insert("ipadomainlevel".into(), vec!["2".into()]);
+        assert_eq!(domain_level_from(std::slice::from_ref(&entry)).unwrap(), 2);
+        entry.attrs.insert("ipadomainlevel".into(), vec!["bad".into()]);
+        assert!(domain_level_from(std::slice::from_ref(&entry)).is_err());
+        entry.attrs.insert("ipadomainlevel".into(), vec!["2".into(), "3".into()]);
+        assert!(domain_level_from(&[entry]).is_err());
+    }
 }

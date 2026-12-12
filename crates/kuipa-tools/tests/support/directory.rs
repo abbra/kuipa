@@ -778,6 +778,10 @@ impl Directory for KdcDirectory {
         Ok(Use::Counted)
     }
 
+    fn domain_level(&self) -> Result<u32, DirectoryError> {
+        Ok(2)
+    }
+
     fn add_trust_invitation(&self, hash: &[u8; 48], not_after: u64) -> Result<(), DirectoryError> {
         self.invitations.lock().unwrap().insert(*hash, not_after);
         Ok(())

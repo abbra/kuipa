@@ -10,10 +10,11 @@
 //! k  = HKDF(ss, "req" ‖ T)
 //!      ── TrustRequest(alg, kid, realm B, realm A, direction, ct, ek_e,
 //!            GCM_k(secret, A's realm, A's delegation, A's server key,
-//!                  ML-DSA(A's server key, T, "ipa-ku-trust/v1 request"))) ──▶
+//!                  ML-DSA(A's server key, T, "ipa-ku-trust/v1 request"),
+//!                  A's domain level)) ──▶
 //! (ct_e, ss_e) = Encaps(ek_e)                T' = H(T ‖ H(ct_e))
 //! k' = HKDF(ss ‖ ss_e, "rsp" ‖ T')           trust secret = HKDF(ss ‖ ss_e, "trust-secret" ‖ T')
-//!      ◀── TrustResponse(ct_e, GCM_k'(B's realm)) ──
+//!      ◀── TrustResponse(ct_e, GCM_k'(B's realm, B's domain level)) ──
 //! ```
 //!
 //! The invitation's secret authorises the request; A's delegation, checked
@@ -41,6 +42,21 @@ pub(crate) const SIGN_CONTEXT: &[u8] = b"ipa-ku-trust/v1 request";
 
 const PREFIX: &str = "ipa-ku-trust1";
 const SECRET_LABEL: &[u8] = b"ipa-ku-trust/v1 invitation";
+/// Minimum IPA domain level required for IPA-to-IPA trust.
+pub const MIN_TRUST_DOMAIN_LEVEL: u32 = 2;
+
+/// Reject realms that have not enabled IPA-to-IPA trust.
+///
+/// # Errors
+///
+/// The domain level is too low.
+pub fn check_domain_level(level: u32) -> Result<()> {
+    if level < MIN_TRUST_DOMAIN_LEVEL {
+        return Err(Error::Mismatch("IPA trust requires domain level 2"));
+    }
+    Ok(())
+}
+
 
 /// Trust direction from the local realm's perspective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +389,7 @@ impl TrustRequest {
             delegation: Delegation::from_json(r.bytes()?)?,
             signer_key: r.str()?.to_owned(),
             signature: r.bytes()?.to_vec(),
+            domain_level: u32::from_be_bytes(r.fixed()?),
         };
         r.finish()?;
         Ok(body)
@@ -383,6 +400,7 @@ impl TrustRequest {
         &self,
         ss: &[u8],
         t: &[u8],
+        domain_level: u32,
         own: &TrustedRealm,
     ) -> Result<(TrustResponse, SecretBuf)> {
         // Importing runs the FIPS 203 encapsulation-key check.
@@ -391,6 +409,7 @@ impl TrustRequest {
         let (k, secret) = response_keys(self.alg, ss, ss_e.as_ref(), t, &ct_e)?;
         let mut w = Writer::new(PAYLOAD_MAGIC);
         put_realm(&mut w, own)?;
+        w.fixed(&domain_level.to_be_bytes());
         let response = TrustResponse {
             sealed: primitives::seal(k.as_ref(), &w.finish())?.into(),
             ciphertext: ct_e.into(),
@@ -406,6 +425,7 @@ pub(crate) struct TrustBody {
     pub(crate) delegation: Delegation,
     pub(crate) signer_key: String,
     pub(crate) signature: Vec<u8>,
+    pub(crate) domain_level: u32,
 }
 
 /// `k'` and the trust secret.
@@ -505,6 +525,7 @@ pub fn request(
     own: &TrustedRealm,
     delegation: &Delegation,
     signing: &SigningKey,
+    domain_level: u32,
 ) -> Result<(TrustRequest, PendingTrust)> {
     if adv.info().realm != invitation.realm {
         return Err(Error::WrongRealm);
@@ -529,7 +550,8 @@ pub fn request(
     put_realm(&mut w, own)?;
     w.bytes(delegation.to_json().as_bytes())
         .str(&signing.public().to_jwk_json())
-        .bytes(&signature);
+        .bytes(&signature)
+        .fixed(&domain_level.to_be_bytes());
     let body = SecretBuf::new(w.finish());
     let k = DOMAIN.derive_key(key.alg().hash(), &[ss.as_ref()], "req", &[&t])?;
     request.sealed = primitives::seal(k.as_ref(), body.as_ref())?.into();
@@ -578,6 +600,8 @@ impl PendingTrust {
             primitives::open(k.as_ref(), &response.sealed).map_err(|_| Error::BadResponse)?;
         let mut r = Reader::new(plain.as_ref(), PAYLOAD_MAGIC, "trust response payload")?;
         let partner = get_realm(&mut r)?;
+        let domain_level = u32::from_be_bytes(r.fixed()?);
+        check_domain_level(domain_level)?;
         r.finish()?;
         if partner.realm != self.realm || !partner.anchors.contains(&self.anchor) {
             return Err(Error::Mismatch("trusted realm"));
@@ -613,9 +637,13 @@ mod tests {
     struct Trusts {
         invitations: Mutex<HashMap<[u8; 48], u64>>,
         recorded: Mutex<Vec<(TrustedRealm, Vec<u8>, TrustDirection)>>,
+        level: Mutex<Option<u32>>,
     }
 
     impl Directory for Trusts {
+        fn domain_level(&self) -> Result<u32, DirectoryError> {
+            Ok(self.level.lock().unwrap().unwrap_or(2))
+        }
         fn add_trust_invitation(
             &self,
             hash: &[u8; 48],
@@ -759,6 +787,7 @@ mod tests {
             &a.server.as_partner(),
             &a.server.delegation(),
             &a.signing,
+            2,
         )
         .unwrap();
         let mut bytes = req.to_bytes();
@@ -789,6 +818,60 @@ mod tests {
     }
 
     #[test]
+    fn domain_levels_are_required_before_consuming_an_invitation() {
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        let dir = Trusts::default();
+        let anchor = *b.anchor.public().thumbprint();
+        let inv = Invitation::new("B.TEST", anchor).unwrap();
+        let hash = inv.secret_hash().unwrap();
+        dir.add_trust_invitation(&hash, now() + 3600).unwrap();
+        let adv = verified(&b, &anchor);
+        let make_request = |level| {
+            request(&adv, &inv, &a.server.as_partner(), &a.server.delegation(), &a.signing, level).unwrap()
+        };
+        let (old, _) = make_request(1);
+        assert!(b.server.establish_trust(&old, &dir).is_err());
+        let (req, _) = make_request(2);
+        *dir.level.lock().unwrap() = Some(1);
+        assert!(b.server.establish_trust(&req, &dir).is_err());
+        *dir.level.lock().unwrap() = Some(2);
+
+        let mut missing = req.clone();
+        let key = b.server.keys().trust_key(missing.kid()).unwrap();
+        let ss = key.decapsulate(missing.ciphertext()).unwrap();
+        let t = missing.transcript(b.server.keys().signing.public().thumbprint()).unwrap();
+        let k = DOMAIN.derive_key(missing.alg().hash(), &[ss.as_ref()], "req", &[&t]).unwrap();
+        let plain = primitives::open(k.as_ref(), &missing.sealed).unwrap();
+        missing.sealed = primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4]).unwrap().into();
+        assert!(b.server.establish_trust(&missing, &dir).is_err());
+        assert!(dir.recorded.lock().unwrap().is_empty());
+        assert!(dir.invitations.lock().unwrap().contains_key(&hash));
+        assert!(b.server.establish_trust(&req, &dir).is_ok());
+    }
+
+    #[test]
+    fn response_requires_an_authenticated_current_domain_level() {
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        let anchor = *b.anchor.public().thumbprint();
+        let inv = Invitation::new("B.TEST", anchor).unwrap();
+        let adv = verified(&b, &anchor);
+        for level in [1, 2] {
+            let (req, pending) = request(&adv, &inv, &a.server.as_partner(), &a.server.delegation(), &a.signing, 2).unwrap();
+            let key = b.server.keys().trust_key(req.kid()).unwrap();
+            let ss = key.decapsulate(req.ciphertext()).unwrap();
+            let t = req.transcript(b.server.keys().signing.public().thumbprint()).unwrap();
+            let (mut response, _) = req.respond(ss.as_ref(), &t, level, &b.server.as_partner()).unwrap();
+            if level == 2 {
+                let ss_e = pending.ephemeral.decapsulate(&response.ciphertext).unwrap();
+                let (k, _) = response_keys(pending.alg, pending.ss.as_ref(), ss_e.as_ref(), &pending.t, &response.ciphertext).unwrap();
+                let plain = primitives::open(k.as_ref(), &response.sealed).unwrap();
+                response.sealed = primitives::seal(k.as_ref(), &plain.as_ref()[..plain.as_ref().len() - 4]).unwrap().into();
+            }
+            assert!(pending.finish(&response).is_err());
+        }
+    }
+
+    #[test]
     fn invitation_direction_cannot_be_widened() {
         let (a, b) = (realm("A.TEST"), realm("B.TEST"));
         let dir = Trusts::default();
@@ -805,6 +888,7 @@ mod tests {
             &a.server.as_partner(),
             &a.server.delegation(),
             &a.signing,
+            2,
         )
         .unwrap();
         assert!(b.server.establish_trust(&widened_request, &dir).is_err());
@@ -815,6 +899,7 @@ mod tests {
             &a.server.as_partner(),
             &a.server.delegation(),
             &a.signing,
+            2,
         )
         .unwrap();
         let response = b.server.establish_trust(&request, &dir).unwrap();
@@ -838,6 +923,7 @@ mod tests {
             &a.server.as_partner(),
             &a.server.delegation(),
             &a.signing,
+            2,
         )
         .unwrap();
         let response = b.server.establish_trust(&request, &dir).unwrap();
@@ -868,6 +954,7 @@ mod tests {
                 &a.server.as_partner(),
                 &a.server.delegation(),
                 &a.signing,
+                2,
             )
             .unwrap();
             let response = b.server.establish_trust(&req, &dir).unwrap();
@@ -901,6 +988,7 @@ mod tests {
                 &a.server.as_partner(),
                 &a.server.delegation(),
                 &a.signing,
+                2,
             )
             .unwrap();
             let response = b.server.establish_trust(&req, &dir).unwrap();
@@ -937,6 +1025,7 @@ mod tests {
                 &own,
                 &a.server.delegation(),
                 &a.signing,
+                2,
             )
             .unwrap();
             let refused = b.server.establish_trust(&req, &dir).is_err();
@@ -961,6 +1050,7 @@ mod tests {
             &own,
             &a.server.delegation(),
             &a.signing,
+            2,
         )
         .unwrap();
         assert!(b.server.establish_trust(&req, &dir).is_err());
@@ -980,6 +1070,7 @@ mod tests {
                 &a.server.as_partner(),
                 &a.server.delegation(),
                 signing,
+                2,
             )
             .unwrap();
             b.server.establish_trust(&req, &dir)
@@ -1005,6 +1096,7 @@ mod tests {
             &a.server.as_partner(),
             &a.server.delegation(),
             &a.signing,
+            2,
         )
         .unwrap();
         let mut bytes = req.to_bytes();
@@ -1020,7 +1112,8 @@ mod tests {
                 &other,
                 &a.server.as_partner(),
                 &a.server.delegation(),
-                &a.signing
+                &a.signing,
+                2
             ),
             Err(Error::WrongRealm)
         ));

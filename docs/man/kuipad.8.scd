@@ -102,6 +102,8 @@ days (default 7, at most 400). By default users of this realm can
 authenticate to the invited realm. Use *--two-way* to authorize both
 directions.
 
+The local IPA domain level must be at least 2.
+
 ## establish-trust --invitation-file _FILE_ --server _HOST_... [--two-way] [--config _FILE_]
 
 Trust the realm that issued the invitation; _HOST_ names its servers,
@@ -109,6 +111,9 @@ repeat one per server. Use *--two-way* only when the invitation was
 issued with *--two-way*. The two options must agree. _FILE_ may be *-*
 to read the invitation from standard input. Delete an existing trust
 before changing its direction.
+
+Both IPA realms must have domain level 2 or higher. Peers that do not
+authenticate their domain level cannot establish a trust.
 
 ## tang-keygen [--config _FILE_]
 

@@ -7,12 +7,16 @@ chain only after verifying them through A.
 
 ## Establishing a trust
 
+Both realms must have IPA domain level 2 or higher. Upgrade the servers in
+both realms and raise each domain level before issuing or accepting an
+invitation; a peer that does not send its level is refused.
+
 B invites, A answers:
 
 ```sh
 # On a server of B: an invitation, valid 7 days by default.
 kuipad trust-invitation --days 2
-#   ipa-ku-trust1:B.TEST:<B anchor>:<one-time secret>
+#   ipa-ku-trust1:B.TEST:<B anchor>:<direction>:<one-time secret>
 
 # On a server of A, with the invitation in a file:
 kuipad establish-trust --invitation-file invite.txt --server ipa1.b.test

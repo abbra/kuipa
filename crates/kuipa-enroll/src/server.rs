@@ -699,6 +699,15 @@ pub trait Directory {
         Ok(Vec::new())
     }
 
+    /// Read the current IPA domain level from the directory.
+    ///
+    /// # Errors
+    ///
+    /// The level is unavailable or invalid.
+    fn domain_level(&self) -> Result<u32, DirectoryError> {
+        Err("IPA domain level is unavailable".into())
+    }
+
     /// Record a trust invitation (the hash of its secret), usable once
     /// until `not_after` (§17.4).
     ///
@@ -3432,12 +3441,16 @@ impl EnrollServer {
             ));
         }
         signer.verify_with_context(&t, trust::SIGN_CONTEXT, &body.signature)?;
+        trust::check_domain_level(body.domain_level)?;
+        let domain_level = directory.domain_level()?;
+        trust::check_domain_level(domain_level)?;
         directory.check_trust_direction(&partner.domain, request.direction())?;
         directory.consume_trust_invitation(&trust::secret_hash(
             body.secret.as_ref(),
             request.direction(),
         )?)?;
-        let (response, secret) = request.respond(ss.as_ref(), &t, &self.as_partner())?;
+        let (response, secret) =
+            request.respond(ss.as_ref(), &t, domain_level, &self.as_partner())?;
         directory.record_trust(&partner, secret.as_ref(), request.direction())?;
         Ok(response)
     }

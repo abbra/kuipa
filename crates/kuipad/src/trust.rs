@@ -112,6 +112,7 @@ pub async fn establish(
     endpoints: &BTreeMap<String, String>,
     directory: &(dyn Directory + Send + Sync),
 ) -> Result<(Established, bool), Error> {
+    trust::check_domain_level(directory.domain_level()?)?;
     let mut failures = Vec::new();
     for s in servers {
         let adv =
@@ -123,12 +124,15 @@ pub async fn establish(
                 }
             };
         directory.check_trust_direction(&adv.info().domain, invitation.direction().inverse())?;
+        let domain_level = directory.domain_level()?;
+        trust::check_domain_level(domain_level)?;
         let (request, pending) = trust::request(
             &adv,
             invitation,
             &server.as_partner(),
             &server.delegation(),
             &server.keys().signing,
+            domain_level,
         )?;
         let target = url(s, endpoints);
         let tls = (!target.contains("://") || target.starts_with("https://"))
@@ -147,6 +151,7 @@ pub async fn establish(
         }
         let body = capped_body(response, MAX_RESPONSE_BYTES).await?;
         let established = pending.finish(&TrustResponse::from_bytes(&body)?)?;
+        trust::check_domain_level(directory.domain_level()?)?;
         let recorded = match directory.record_trust(
             &established.partner,
             established.secret.as_ref(),
