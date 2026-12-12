@@ -10,8 +10,8 @@
 //! use kuipa_ldap::{Auth, LdapConnection, Scope, Tls};
 //!
 //! # fn example() -> Result<(), kuipa_ldap::LdapError> {
-//! let mut conn = LdapConnection::connect("ldapi://%2Frun%2Fslapd-EXAMPLE-COM.socket", Tls::Off, Some(Duration::from_secs(10)))?;
-//! conn.bind(&Auth::Gssapi)?;
+//! let conn = LdapConnection::connect("ldapi://%2Frun%2Fslapd-EXAMPLE-COM.socket", Tls::Off, Some(Duration::from_secs(10)))?;
+//! let mut conn = conn.bind(&Auth::Gssapi)?;
 //! for e in conn.search("cn=accounts,dc=example,dc=com", Scope::Subtree, "(fqdn=web1.example.com)", &["cn"])? {
 //!     println!("{}: {:?}", e.dn, e.attrs);
 //! }
@@ -23,7 +23,9 @@
 mod conn;
 mod ffi;
 
-pub use conn::{ExtendedResult, LdapConnection, Mod, ModOp, SearchEntry, Tls};
+pub use conn::{
+    Attr, Bound, Endpoint, ExtendedResult, LdapConnection, Mod, ModOp, SearchEntry, Tls, Unbound,
+};
 
 use libc::c_int;
 use thiserror::Error;
