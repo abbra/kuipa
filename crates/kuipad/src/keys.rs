@@ -29,10 +29,24 @@ pub struct Handler {
     pub runas: Option<String>,
 }
 
-/// The `keys` configuration (§18.5).
-pub struct Keys {
+/// Local custody handlers run in-process (either by `kuipad` or by
+/// `kuipad keys-broker`).
+pub struct LocalKeys {
     handlers: Vec<(Namespace, Handler)>,
-    broker: Option<PathBuf>,
+}
+
+/// Client handle to the privileged local custody broker socket.
+pub struct BrokerClient {
+    path: PathBuf,
+}
+
+/// How the daemon serves the `keys` operation: mutually exclusive local
+/// handlers or a remote custody broker client.
+pub enum KeysBackend {
+    /// Run handlers directly in-process.
+    Local(LocalKeys),
+    /// Forward fetches to the privileged local custody broker.
+    Broker(BrokerClient),
 }
 
 /// Magic of a broker request.
@@ -130,24 +144,11 @@ impl BrokerAnswer {
     }
 }
 
-impl Keys {
-    /// From the configuration's handler table; `None` where the table
-    /// names no executable for a namespace, disabling it.
+impl BrokerClient {
+    /// Connect to the privileged local custody broker at `path`.
     #[must_use]
-    pub fn new(handlers: Vec<(Namespace, Handler)>) -> Self {
-        Self {
-            broker: None,
-            handlers,
-        }
-    }
-
-    /// Send exports to the privileged local custody broker.
-    #[must_use]
-    pub fn broker(path: PathBuf) -> Self {
-        Self {
-            handlers: Vec::new(),
-            broker: Some(path),
-        }
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
     }
 
     /// Hand `fetch` to the custody broker with the caller's `token` and its
@@ -157,16 +158,15 @@ impl Keys {
     ///
     /// # Errors
     ///
-    /// An error: no broker is configured, it cannot be reached, or
-    /// it refused.
-    pub fn fetch_via_broker(
+    /// An error: the broker cannot be reached or refused.
+    pub fn fetch(
         &self,
         fetch: &KeysFetch,
         token: &[u8],
         cb: &[u8; 32],
     ) -> Result<BrokerAnswer, Error> {
-        let path = self.broker.as_ref().ok_or("no custody broker")?;
-        let mut stream = UnixStream::connect(path).map_err(|e| format!("custody broker: {e}"))?;
+        let mut stream =
+            UnixStream::connect(&self.path).map_err(|e| format!("custody broker: {e}"))?;
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(60)))
             .map_err(|e| format!("custody broker: {e}"))?;
@@ -193,11 +193,14 @@ impl Keys {
             _ => Err("invalid custody broker response".into()),
         }
     }
+}
 
-    /// Whether fetches go to a custody broker.
+impl LocalKeys {
+    /// From the configuration's handler table; namespaces absent from the table
+    /// are disabled.
     #[must_use]
-    pub fn has_broker(&self) -> bool {
-        self.broker.is_some()
+    pub fn new(handlers: Vec<(Namespace, Handler)>) -> Self {
+        Self { handlers }
     }
 
     /// Run the handler for `fetch` and answer with its value (§18.2).
@@ -343,8 +346,8 @@ mod tests {
 
     /// A handler that prints its arguments, one line.  `/bin/echo` and not a
     /// script we write: the test tmpdir may be mounted noexec.
-    fn echo_keys(namespace: Namespace) -> Keys {
-        Keys::new(vec![(
+    fn echo_keys(namespace: Namespace) -> LocalKeys {
+        LocalKeys::new(vec![(
             namespace,
             Handler {
                 command: "/bin/echo".into(),
@@ -353,7 +356,7 @@ mod tests {
         )])
     }
 
-    fn run(keys: &Keys, namespace: Namespace, nickname: &str, alg: Option<WrapAlg>) -> String {
+    fn run(keys: &LocalKeys, namespace: Namespace, nickname: &str, alg: Option<WrapAlg>) -> String {
         let fetch = KeysFetch {
             namespace,
             nickname: nickname.to_owned(),
@@ -439,7 +442,7 @@ mod tests {
         let path = dir.join("broker.sock");
         let listener = UnixListener::bind(&path).expect("bind broker");
         let thread = std::thread::spawn(move || {
-            let keys = Keys::new(
+            let keys = LocalKeys::new(
                 [Namespace::Dm, Namespace::Ca, Namespace::CaWrapped]
                     .into_iter()
                     .map(|namespace| {
@@ -454,7 +457,7 @@ mod tests {
                     .collect(),
             );
             for _ in 0..4 {
-                Keys::serve_request(listener.accept().expect("accept").0, &|request| {
+                LocalKeys::serve_request(listener.accept().expect("accept").0, &|request| {
                     assert_eq!(request.token, b"token", "the proof reaches the broker");
                     assert_eq!(request.cb, [7; 32]);
                     Ok(BrokerAnswer {
@@ -469,38 +472,35 @@ mod tests {
                 .expect("reply");
             }
         });
-        let proxy = Keys::broker(path.clone());
+        let proxy = BrokerClient::new(path.clone());
         let mut fetch = KeysFetch {
             namespace: Namespace::Dm,
             nickname: String::new(),
             alg: None,
         };
         let (token, cb) = (b"token".as_slice(), [7; 32]);
-        let answer = proxy.fetch_via_broker(&fetch, token, &cb).expect("export");
+        let answer = proxy.fetch(&fetch, token, &cb).expect("export");
         assert_eq!(answer.value, b"dmhash");
         assert_eq!(answer.principal, "host/ipa1.example.test@EXAMPLE.TEST");
         assert_eq!(answer.binding, [9; 32], "the broker's binding comes back");
         fetch.namespace = Namespace::Ca;
         fetch.nickname = "certificate".into();
         assert_eq!(
-            proxy
-                .fetch_via_broker(&fetch, token, &cb)
-                .expect("CA export")
-                .value,
+            proxy.fetch(&fetch, token, &cb).expect("CA export").value,
             b"certificate"
         );
         fetch.namespace = Namespace::CaWrapped;
         fetch.alg = Some(kuipa_enroll::keys::WrapAlg::Aes256Wrap);
         assert_eq!(
             proxy
-                .fetch_via_broker(&fetch, token, &cb)
+                .fetch(&fetch, token, &cb)
                 .expect("wrapped export")
                 .value,
             b"wrapped"
         );
         fetch.namespace = Namespace::Ra;
         fetch.alg = None;
-        assert!(proxy.fetch_via_broker(&fetch, token, &cb).is_err());
+        assert!(proxy.fetch(&fetch, token, &cb).is_err());
         thread.join().expect("broker thread");
         std::fs::remove_dir_all(dir).expect("remove fixture");
     }

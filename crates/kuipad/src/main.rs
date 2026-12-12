@@ -135,13 +135,17 @@ fn parse_args() -> Result<Args, Error> {
 
 /// The keys operation's handler: the custody broker where one is configured,
 /// else the handlers run in-process.
-fn open_keys_service(cfg: &Config) -> Result<Option<Arc<kuipad::keys::Keys>>, Error> {
+fn open_keys_service(cfg: &Config) -> Result<Option<Arc<kuipad::keys::KeysBackend>>, Error> {
     match &cfg.keys {
         Some(keys) if keys.enabled => match &keys.broker {
-            Some(broker) => Ok(Some(Arc::new(kuipad::keys::Keys::broker(broker.clone())))),
-            None => Ok(cfg.keys_service()?),
+            Some(broker) => Ok(Some(Arc::new(kuipad::keys::KeysBackend::Broker(
+                kuipad::keys::BrokerClient::new(broker.clone()),
+            )))),
+            None => Ok(cfg
+                .keys_service()?
+                .map(|local| Arc::new(kuipad::keys::KeysBackend::Local(local)))),
         },
-        _ => Ok(cfg.keys_service()?),
+        _ => Ok(None),
     }
 }
 
@@ -546,8 +550,8 @@ fn run(args: &Args) -> Result<(), Error> {
             // section (`contrib/gssproxy-kuipad-keys.conf.example`): the broker
             // is the only one that accepts a custody caller's token.
             let mut directory = LdapDirectory::new(&cfg)?;
-            directory.serve_keys(keys);
-            kuipad::keys::Keys::serve_broker(&listener, &|request| {
+            directory.serve_keys(Arc::new(kuipad::keys::KeysBackend::Local(keys)));
+            kuipad::keys::LocalKeys::serve_broker(&listener, &|request| {
                 directory.broker_fetch(request)
             })?;
             Ok(())
