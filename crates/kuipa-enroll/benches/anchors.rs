@@ -125,7 +125,7 @@ fn state(c: &mut Criterion) {
             b.iter(|| black_box(&l.state).to_bytes());
         });
         g.bench_function(format!("decode/{claims}"), |b| {
-            b.iter(|| AnchorState::from_bytes(black_box(&bytes)).expect("decode"));
+            b.iter(|| AnchorState::from_trusted_bytes(black_box(&bytes)).expect("decode"));
         });
     });
 }

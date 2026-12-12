@@ -60,8 +60,9 @@ fn apply(
         "snapshot byte bound exceeded: {}",
         bytes.len()
     );
-    let mut inbound = AnchorState::from_bytes(&bytes).expect("decode transfer");
-    inbound.admit(local, members, None, REALM, &Policy::default(), now);
+    let inbound = crate::anchors::UnverifiedAnchorState::from_bytes(&bytes)
+        .expect("decode transfer")
+        .admit(local, members, None, REALM, &Policy::default(), now);
     local.merge(&inbound, &GenerationClock::new());
     bytes.len()
 }
