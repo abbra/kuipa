@@ -131,6 +131,8 @@ fn server_keys(signing: SigningKey) -> ServerKeys {
 
 fn info(anchor: &SigningKey, fqdn: &str, servers: &[String], cas: &[Vec<u8>]) -> RealmInfo {
     RealmInfo {
+        sid: None,
+        ranges: Vec::new(),
         servers: servers.to_vec(),
         ca_certs: cas.to_vec(),
         pkinit_anchors: cas.to_vec(),

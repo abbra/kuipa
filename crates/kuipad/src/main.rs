@@ -16,11 +16,12 @@
 //! kuipad rotate-keys [--join] [--escrow] [--trust] [--signing] [--config FILE]
 //!                                                new keys (default: join, escrow, trust);
 //!                                                the old ones are retired
-//! kuipad trust-invitation [--days N] [--config FILE]
+//! kuipad trust-invitation [--two-way] [--days N] [--config FILE]
 //!                                                invite another realm to trust this one
 //!                                                (default: valid for 7 days)
-//! kuipad establish-trust --invitation-file F --server S... [--config FILE]
+//! kuipad establish-trust --invitation-file F|- --server S... [--two-way] [--config FILE]
 //!                                                trust the realm that issued F
+//!                                                (`-`: read it from standard input)
 //! kuipad add-voucher-key --file JWK [--config FILE]
 //!                                                accept vouchers under a voucher key (§9)
 //! kuipad add-witness-key --file JWK [--config FILE]
@@ -118,7 +119,7 @@ fn parse_args() -> Result<Args, Error> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => args.config = it.next().ok_or("--config needs a value")?,
-            "--join" | "--escrow" | "--trust" | "--signing" | "--head" => {
+            "--join" | "--escrow" | "--trust" | "--signing" | "--head" | "--two-way" => {
                 args.flags.push(arg[2..].to_owned());
             }
             "--join-days" | "--escrow-days" | "--days" | "--invitation-file" | "--server"
@@ -178,6 +179,44 @@ fn peer_settings(cfg: &Config, ca_certs: Vec<Vec<u8>>) -> Settings {
     }
 }
 
+/// This realm's domain SID to advertise: the configured one, else the
+/// directory's.  A directory that cannot tell leaves it out (the trust
+/// then has no SID on the partner's side), never fails the command.
+fn own_sid(
+    cfg: &Config,
+    configured: Option<String>,
+    directory: &dyn kuipa_enroll::server::Directory,
+) -> Option<String> {
+    if configured.is_some() {
+        return configured;
+    }
+    match directory.domain_sid() {
+        Ok(sid) => sid,
+        Err(e) => {
+            tracing::warn!(
+                "cannot read the domain SID of {} ({e}); not advertising it",
+                cfg.realm
+            );
+            None
+        }
+    }
+}
+
+/// This realm's local POSIX ID ranges to advertise, from the directory;
+/// a directory that cannot tell leaves them out, never fails the command.
+fn own_ranges(
+    cfg: &Config,
+    directory: &dyn kuipa_enroll::server::Directory,
+) -> Vec<kuipa_enroll::realm::IdRange> {
+    directory.id_ranges().unwrap_or_else(|e| {
+        tracing::warn!(
+            "cannot read the ID ranges of {} ({e}); not advertising them",
+            cfg.realm
+        );
+        Vec::new()
+    })
+}
+
 async fn serve(cfg: Config) -> Result<(), Error> {
     let store = KeyStore::new(&cfg.key_dir);
     let keys = store.load()?;
@@ -206,7 +245,9 @@ async fn serve(cfg: Config) -> Result<(), Error> {
         &cfg.server,
         keys.signing.public(),
     )?;
-    let info = cfg.realm_info(servers, anchor.as_ref().map(|a| *a.public().thumbprint()))?;
+    let mut info = cfg.realm_info(servers, anchor.as_ref().map(|a| *a.public().thumbprint()))?;
+    info.sid = own_sid(&cfg, info.sid.take(), &*directory);
+    info.ranges = own_ranges(&cfg, &*directory);
     let ca_certs = info.ca_certs.clone();
     let ledger = open_ledger(
         &cfg,
@@ -352,8 +393,16 @@ fn head_of(store: &KeyStore) -> Result<(u64, kuipa_enroll::merkle::Hash), Error>
 /// `trust-invitation`: issue an invitation for another realm (§17.4).
 fn trust_invitation(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Error> {
     let anchor = store.anchor()?;
-    let invitation =
-        kuipa_enroll::trust::Invitation::new(&cfg.realm, *anchor.public().thumbprint())?;
+    let direction = if args.flag("two-way") {
+        kuipa_enroll::trust::TrustDirection::Both
+    } else {
+        kuipa_enroll::trust::TrustDirection::Outbound
+    };
+    let invitation = kuipa_enroll::trust::Invitation::new_with_direction(
+        &cfg.realm,
+        *anchor.public().thumbprint(),
+        direction,
+    )?;
     let days = args.bounded_days(7)?;
     let not_after = tang_pqc::now() + days.as_secs();
     LdapDirectory::new(cfg)?.add_trust_invitation(&invitation.secret_hash()?, not_after)?;
@@ -366,7 +415,20 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
     let file = args
         .option("invitation-file")
         .ok_or("--invitation-file is required")?;
-    let invitation = kuipa_enroll::trust::Invitation::parse(&std::fs::read(file)?)?;
+    // `-`: standard input, which `reexec_unprivileged` leaves unread and
+    // `exec` hands on, so the invitation need not touch a file or argv.
+    let text = if file == "-" {
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut text)?;
+        text
+    } else {
+        std::fs::read(file)?
+    };
+    let invitation = kuipa_enroll::trust::Invitation::parse(&text)?;
+    if args.flag("two-way") != (invitation.direction() == kuipa_enroll::trust::TrustDirection::Both)
+    {
+        return Err("invitation direction does not match --two-way".into());
+    }
     let servers = args.all("server");
     if servers.is_empty() {
         return Err("at least one --server of the inviting realm is required".into());
@@ -391,6 +453,8 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
             .unwrap_or_else(|_| vec![cfg.server.clone()]),
         anchor.as_ref().map(|a| *a.public().thumbprint()),
     )?;
+    info.sid = own_sid(cfg, info.sid.take(), &directory);
+    info.ranges = own_ranges(cfg, &directory);
     // What the system crypto policy allows, as tang_pqc's default narrows to.
     let policy = tang_pqc::Policy::from_system()?;
     // The anchors this server's delegation is proven by.
@@ -413,8 +477,13 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
     );
     if !recorded {
         println!(
-            "record it with the trust secret: ipa trust-add --type=ipa {} --trust_secret",
-            p.realm
+            "record it with the trust secret: ipa trust-add --type=ipa {} --trust-secret=SECRET{}",
+            p.realm,
+            if established.direction == kuipa_enroll::trust::TrustDirection::Both {
+                " --two-way"
+            } else {
+                ""
+            }
         );
         println!(
             "trust secret: {}",

@@ -4,11 +4,11 @@
 //! administrator, sends B a trust request sealed to B's trust key:
 //!
 //! ```text
-//! invitation = ipa-ku-trust1:<REALM-B>:<B anchor>:<one-time secret>
+//! invitation = ipa-ku-trust1:<REALM-B>:<B anchor>:<direction>:<one-time secret>
 //! (ct, ss)     = Encaps(ek_trust)            (dk_e, ek_e) = KeyGen()
-//! T  = H(alg ‖ kid ‖ B signer ‖ realm B ‖ realm A ‖ H(ct) ‖ H(ek_e))
+//! T  = H(alg ‖ kid ‖ B signer ‖ realm B ‖ realm A ‖ direction ‖ H(ct) ‖ H(ek_e))
 //! k  = HKDF(ss, "req" ‖ T)
-//!      ── TrustRequest(alg, kid, realm B, realm A, ct, ek_e,
+//!      ── TrustRequest(alg, kid, realm B, realm A, direction, ct, ek_e,
 //!            GCM_k(secret, A's realm, A's delegation, A's server key,
 //!                  ML-DSA(A's server key, T, "ipa-ku-trust/v1 request"))) ──▶
 //! (ct_e, ss_e) = Encaps(ek_e)                T' = H(T ‖ H(ct_e))
@@ -31,7 +31,7 @@ use tang_pqc::{ExchangeKey, ExchangeKeyPair, KemAlg, SigningKey, Thumbprint, b64
 use crate::delegation::Delegation;
 use crate::enrollment::Secret;
 use crate::error::{Error, Result};
-use crate::realm::{TrustedRealm, VerifiedRealm};
+use crate::realm::{IdRange, TrustedRealm, VerifiedRealm, check_ranges};
 
 /// Domain of all trust derivations.
 pub const DOMAIN: Domain = Domain::new("ipa-ku-trust/v1");
@@ -42,12 +42,44 @@ pub(crate) const SIGN_CONTEXT: &[u8] = b"ipa-ku-trust/v1 request";
 const PREFIX: &str = "ipa-ku-trust1";
 const SECRET_LABEL: &[u8] = b"ipa-ku-trust/v1 invitation";
 
-/// A trust invitation:
-/// `ipa-ku-trust1:<REALM>:<anchor thumbprint>:<one-time secret>`.
+/// Trust direction from the local realm's perspective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TrustDirection {
+    /// The partner authenticates to this realm.
+    Inbound = 1,
+    /// This realm authenticates to the partner.
+    Outbound = 2,
+    /// Both realms authenticate to each other.
+    Both = 3,
+}
+
+impl TrustDirection {
+    /// The partner's corresponding direction.
+    #[must_use]
+    pub fn inverse(self) -> Self {
+        match self {
+            Self::Inbound => Self::Outbound,
+            Self::Outbound => Self::Inbound,
+            Self::Both => Self::Both,
+        }
+    }
+
+    fn issuer(value: u8) -> Result<Self> {
+        match value {
+            2 => Ok(Self::Outbound),
+            3 => Ok(Self::Both),
+            _ => Err(Error::Malformed("trust invitation direction")),
+        }
+    }
+}
+
+/// A trust invitation: `ipa-ku-trust1:<REALM>:<anchor>:<direction>:<secret>`.
 #[derive(Debug)]
 pub struct Invitation {
     realm: String,
     anchor: Thumbprint,
+    direction: TrustDirection,
     secret: Secret,
 }
 
@@ -59,10 +91,25 @@ impl Invitation {
     ///
     /// An OpenSSL error.
     pub fn new(realm: &str, anchor: Thumbprint) -> Result<Self> {
+        Self::new_with_direction(realm, anchor, TrustDirection::Outbound)
+    }
+
+    /// Create an invitation with the issuer's authorized direction.
+    ///
+    /// # Errors
+    ///
+    /// An unsupported direction or an OpenSSL error.
+    pub fn new_with_direction(
+        realm: &str,
+        anchor: Thumbprint,
+        direction: TrustDirection,
+    ) -> Result<Self> {
+        TrustDirection::issuer(direction as u8)?;
         let s = tang_pqc::primitives::random_secret(32)?;
         Ok(Self {
             realm: realm.into(),
             anchor,
+            direction,
             secret: Secret::new(b64::encode(s.as_ref()).as_bytes()),
         })
     }
@@ -75,10 +122,14 @@ impl Invitation {
     pub fn parse(text: &[u8]) -> Result<Self> {
         let malformed = || Error::Malformed("trust invitation");
         let text = std::str::from_utf8(text).map_err(|_| malformed())?.trim();
-        let mut parts = text.splitn(4, ':');
-        let (Some(PREFIX), Some(realm), Some(anchor), Some(secret)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let mut parts = text.splitn(5, ':');
+        let (Some(PREFIX), Some(realm), Some(anchor), Some(direction), Some(secret)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(malformed());
         };
         if realm.is_empty() || secret.is_empty() {
@@ -87,6 +138,7 @@ impl Invitation {
         Ok(Self {
             realm: realm.into(),
             anchor: anchor.parse().map_err(|_| malformed())?,
+            direction: TrustDirection::issuer(direction.parse().map_err(|_| malformed())?)?,
             secret: Secret::new(secret.as_bytes()),
         })
     }
@@ -94,7 +146,11 @@ impl Invitation {
     /// Encode.
     #[must_use]
     pub fn encode(&self) -> SecretBuf {
-        let mut s = format!("{PREFIX}:{}:{}:", self.realm, self.anchor).into_bytes();
+        let mut s = format!(
+            "{PREFIX}:{}:{}:{}:",
+            self.realm, self.anchor, self.direction as u8
+        )
+        .into_bytes();
         s.extend_from_slice(self.secret.as_bytes());
         SecretBuf::new(s)
     }
@@ -111,13 +167,19 @@ impl Invitation {
         &self.anchor
     }
 
+    /// The authorized direction from the issuer's perspective.
+    #[must_use]
+    pub fn direction(&self) -> TrustDirection {
+        self.direction
+    }
+
     /// What the inviting realm stores: a hash of the secret.
     ///
     /// # Errors
     ///
     /// An OpenSSL error.
     pub fn secret_hash(&self) -> Result<InvitationHash> {
-        secret_hash(self.secret.as_bytes())
+        secret_hash(self.secret.as_bytes(), self.direction)
     }
 }
 
@@ -125,11 +187,17 @@ impl Invitation {
 /// as no key decides it and a stored hash must outlive a policy change.
 pub type InvitationHash = [u8; primitives::SHA384_LEN];
 
-pub(crate) fn secret_hash(secret: &[u8]) -> Result<InvitationHash> {
-    Ok(primitives::sha384(&[SECRET_LABEL, secret])?)
+pub(crate) fn secret_hash(secret: &[u8], direction: TrustDirection) -> Result<InvitationHash> {
+    Ok(primitives::sha384(&[
+        SECRET_LABEL,
+        &[direction as u8],
+        secret,
+    ])?)
 }
 
-/// Encode a realm's description: `realm ‖ domain ‖ n[server] ‖ n[anchor]`.
+/// Encode a realm's description:
+/// `realm ‖ domain ‖ n[server] ‖ n[anchor] ‖ sid ‖ n[base ‖ size]`
+/// (`sid` empty when the realm has none, the ID ranges' `u32`s big-endian).
 fn put_realm(w: &mut Writer, r: &TrustedRealm) -> Result<()> {
     let count = |n: usize| u8::try_from(n).map_err(|_| Error::Malformed("too many entries"));
     w.str(&r.realm).str(&r.domain).u8(count(r.servers.len())?);
@@ -140,6 +208,13 @@ fn put_realm(w: &mut Writer, r: &TrustedRealm) -> Result<()> {
     for a in &r.anchors {
         w.fixed(a.as_bytes());
     }
+    // The domain SID, empty for none: a SID is never empty.
+    w.str(r.sid.as_deref().unwrap_or_default());
+    w.u8(count(r.ranges.len())?);
+    for range in &r.ranges {
+        w.fixed(&range.base.to_be_bytes())
+            .fixed(&range.size.to_be_bytes());
+    }
     Ok(())
 }
 
@@ -148,7 +223,18 @@ fn get_realm(r: &mut Reader) -> Result<TrustedRealm> {
     let domain = r.str()?.to_owned();
     let servers = r.list(|r| r.str().map(str::to_owned))?;
     let anchors = r.list(|r| r.fixed().map(Thumbprint::from_bytes))?;
+    let sid = Some(r.str()?.to_owned()).filter(|s| !s.is_empty());
+    let ranges = r.list(|r| {
+        Ok(IdRange {
+            base: u32::from_be_bytes(r.fixed()?),
+            size: u32::from_be_bytes(r.fixed()?),
+        })
+    })?;
+    // Bounded here too, so no more than a few are held.
+    check_ranges(&ranges)?;
     Ok(TrustedRealm {
+        sid,
+        ranges,
         realm,
         domain,
         servers,
@@ -169,6 +255,7 @@ pub struct TrustRequest {
     kid: Thumbprint,
     realm: String,
     initiator: String,
+    direction: TrustDirection,
     ciphertext: Box<[u8]>,
     ephemeral_key: Box<[u8]>,
     sealed: Box<[u8]>,
@@ -207,6 +294,9 @@ impl TrustRequest {
     pub fn initiator(&self) -> &str {
         &self.initiator
     }
+    pub(crate) fn direction(&self) -> TrustDirection {
+        self.direction
+    }
 
     /// Encode.
     #[must_use]
@@ -217,6 +307,7 @@ impl TrustRequest {
             .fixed(self.kid.as_bytes())
             .str(&self.realm)
             .str(&self.initiator)
+            .u8(self.direction as u8)
             .bytes(&self.ciphertext)
             .bytes(&self.ephemeral_key)
             .bytes(&self.sealed)
@@ -239,6 +330,7 @@ impl TrustRequest {
             kid: Thumbprint::from_bytes(r.fixed()?),
             realm: r.str()?.into(),
             initiator: r.str()?.into(),
+            direction: TrustDirection::issuer(r.u8()?)?,
             ciphertext: r.bytes_exact(alg.ciphertext_len())?.into(),
             ephemeral_key: r.bytes_exact(alg.encapsulation_key_len())?.into(),
             sealed: r.bytes()?.into(),
@@ -264,6 +356,7 @@ impl TrustRequest {
             .fixed(signer.as_bytes())
             .str(&self.realm)
             .str(&self.initiator)
+            .u8(self.direction as u8)
             .fixed(&primitives::digest(hash, &[&self.ciphertext])?)
             .fixed(&primitives::digest(hash, &[&self.ephemeral_key])?)
             .finish();
@@ -374,6 +467,7 @@ pub struct PendingTrust {
     ss: SecretBuf,
     t: Vec<u8>,
     ephemeral: ExchangeKeyPair,
+    direction: TrustDirection,
     realm: String,
     anchor: Thumbprint,
     own: TrustedRealm,
@@ -383,6 +477,8 @@ pub struct PendingTrust {
 pub struct Established {
     /// The other realm, as it describes itself.
     pub partner: TrustedRealm,
+    /// Direction from the initiating realm's perspective.
+    pub direction: TrustDirection,
     /// The shared trust secret (32 bytes).
     pub secret: SecretBuf,
 }
@@ -421,6 +517,7 @@ pub fn request(
         kid: *key.kid(),
         realm: invitation.realm.clone(),
         initiator: own.realm.clone(),
+        direction: invitation.direction,
         ciphertext: ct.into(),
         ephemeral_key: ephemeral.public().as_bytes().into(),
         sealed: Box::default(),
@@ -441,6 +538,7 @@ pub fn request(
         ss,
         t,
         ephemeral,
+        direction: invitation.direction.inverse(),
         realm: invitation.realm.clone(),
         anchor: invitation.anchor,
         own: own.clone(),
@@ -485,7 +583,11 @@ impl PendingTrust {
             return Err(Error::Mismatch("trusted realm"));
         }
         partner.validate_for(&self.own.realm, &self.own.anchors)?;
-        Ok(Established { partner, secret })
+        Ok(Established {
+            partner,
+            secret,
+            direction: self.direction,
+        })
     }
 }
 
@@ -510,7 +612,7 @@ mod tests {
     #[derive(Default)]
     struct Trusts {
         invitations: Mutex<HashMap<[u8; 48], u64>>,
-        recorded: Mutex<Vec<(TrustedRealm, Vec<u8>)>>,
+        recorded: Mutex<Vec<(TrustedRealm, Vec<u8>, TrustDirection)>>,
     }
 
     impl Directory for Trusts {
@@ -532,11 +634,12 @@ mod tests {
             &self,
             partner: &TrustedRealm,
             secret: &[u8],
+            direction: TrustDirection,
         ) -> Result<(), DirectoryError> {
             self.recorded
                 .lock()
                 .unwrap()
-                .push((partner.clone(), secret.to_vec()));
+                .push((partner.clone(), secret.to_vec(), direction));
             Ok(())
         }
     }
@@ -548,6 +651,14 @@ mod tests {
     }
 
     fn realm(name: &str) -> Realm {
+        realm_with_sid(name, None)
+    }
+
+    fn realm_with_sid(name: &str, sid: Option<&str>) -> Realm {
+        realm_with(name, sid, &[])
+    }
+
+    fn realm_with(name: &str, sid: Option<&str>, ranges: &[IdRange]) -> Realm {
         let anchor = SigningKey::generate(SignatureAlg::MlDsa65).unwrap();
         let signing = SigningKey::generate(SignatureAlg::MlDsa65).unwrap();
         let fqdn = format!("ipa1.{}", name.to_ascii_lowercase());
@@ -561,6 +672,8 @@ mod tests {
         )
         .unwrap();
         let info = RealmInfo {
+            sid: sid.map(str::to_owned),
+            ranges: ranges.to_vec(),
             realm: name.into(),
             domain: name.to_ascii_lowercase(),
             basedn: "dc=test".into(),
@@ -609,6 +722,18 @@ mod tests {
         assert_eq!(back.realm(), "B.TEST");
         assert_eq!(back.anchor(), &anchor);
         assert_eq!(back.secret_hash().unwrap(), inv.secret_hash().unwrap());
+        assert_eq!(back.direction(), TrustDirection::Outbound);
+        let text = String::from_utf8(inv.encode().as_ref().to_vec()).unwrap();
+        assert!(text.starts_with("ipa-ku-trust1:B.TEST:"));
+        let old_layout = format!("ipa-ku-trust1:B.TEST:{anchor}:secret");
+        assert!(Invitation::parse(old_layout.as_bytes()).is_err());
+        assert!(
+            Invitation::parse(
+                text.replacen("ipa-ku-trust1:", "ipa-ku-trust2:", 1)
+                    .as_bytes()
+            )
+            .is_err()
+        );
         for bad in [
             "ipa-ku1:B:x:y",
             "ipa-ku-trust1:B.TEST:notathumbprint:s",
@@ -636,6 +761,10 @@ mod tests {
             &a.signing,
         )
         .unwrap();
+        let mut bytes = req.to_bytes();
+        assert_eq!(&bytes[..5], b"IPTQ\x01");
+        bytes[4] = 2;
+        assert!(TrustRequest::from_bytes(&bytes).is_err());
         let req = TrustRequest::from_bytes(&req.to_bytes()).unwrap();
         let response = b.server.establish_trust(&req, &dir).unwrap();
         let est = pending
@@ -650,11 +779,192 @@ mod tests {
         assert_eq!(recorded[0].0.realm, "A.TEST");
         assert_eq!(recorded[0].0.anchors, [*a.anchor.public().thumbprint()]);
         assert_eq!(recorded[0].1, est.secret.as_ref());
+        assert_eq!(recorded[0].2, TrustDirection::Outbound);
+        assert_eq!(est.direction, TrustDirection::Inbound);
         assert_eq!(secret_text(&est.secret).as_ref().len(), 43);
         drop(recorded);
 
         // The invitation is used up.
         assert!(b.server.establish_trust(&req, &dir).is_err());
+    }
+
+    #[test]
+    fn invitation_direction_cannot_be_widened() {
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        let dir = Trusts::default();
+        let anchor = *b.anchor.public().thumbprint();
+        let inv = Invitation::new("B.TEST", anchor).unwrap();
+        dir.add_trust_invitation(&inv.secret_hash().unwrap(), now() + 3600)
+            .unwrap();
+        let text = String::from_utf8(inv.encode().as_ref().to_vec()).unwrap();
+        let widened = Invitation::parse(text.replacen(":2:", ":3:", 1).as_bytes()).unwrap();
+        let adv = verified(&b, &anchor);
+        let (widened_request, _) = request(
+            &adv,
+            &widened,
+            &a.server.as_partner(),
+            &a.server.delegation(),
+            &a.signing,
+        )
+        .unwrap();
+        assert!(b.server.establish_trust(&widened_request, &dir).is_err());
+        assert!(dir.recorded.lock().unwrap().is_empty());
+        let (request, pending) = request(
+            &adv,
+            &inv,
+            &a.server.as_partner(),
+            &a.server.delegation(),
+            &a.signing,
+        )
+        .unwrap();
+        let response = b.server.establish_trust(&request, &dir).unwrap();
+        assert_eq!(
+            pending.finish(&response).unwrap().direction,
+            TrustDirection::Inbound
+        );
+    }
+
+    #[test]
+    fn two_way_invitation_establishes_both_sides() {
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        let dir = Trusts::default();
+        let anchor = *b.anchor.public().thumbprint();
+        let inv = Invitation::new_with_direction("B.TEST", anchor, TrustDirection::Both).unwrap();
+        dir.add_trust_invitation(&inv.secret_hash().unwrap(), now() + 3600)
+            .unwrap();
+        let (request, pending) = request(
+            &verified(&b, &anchor),
+            &inv,
+            &a.server.as_partner(),
+            &a.server.delegation(),
+            &a.signing,
+        )
+        .unwrap();
+        let response = b.server.establish_trust(&request, &dir).unwrap();
+        assert_eq!(
+            pending.finish(&response).unwrap().direction,
+            TrustDirection::Both
+        );
+        assert_eq!(dir.recorded.lock().unwrap()[0].2, TrustDirection::Both);
+    }
+
+    #[test]
+    fn the_domain_sids_travel_both_ways() {
+        let (sid_a, sid_b) = ("S-1-5-21-111-222-333", "S-1-5-21-4000000000-5-6");
+        // Both realms with a SID, then only the answering one.
+        for (a_sid, b_sid) in [(Some(sid_a), Some(sid_b)), (None, Some(sid_b))] {
+            let (a, b) = (
+                realm_with_sid("A.TEST", a_sid),
+                realm_with_sid("B.TEST", b_sid),
+            );
+            let dir = Trusts::default();
+            let b_anchor = *b.anchor.public().thumbprint();
+            let inv = Invitation::new("B.TEST", b_anchor).unwrap();
+            dir.add_trust_invitation(&inv.secret_hash().unwrap(), now() + 3600)
+                .unwrap();
+            let (req, pending) = request(
+                &verified(&b, &b_anchor),
+                &inv,
+                &a.server.as_partner(),
+                &a.server.delegation(),
+                &a.signing,
+            )
+            .unwrap();
+            let response = b.server.establish_trust(&req, &dir).unwrap();
+            let est = pending.finish(&response).unwrap();
+            assert_eq!(est.partner.sid.as_deref(), b_sid);
+            assert_eq!(dir.recorded.lock().unwrap()[0].0.sid.as_deref(), a_sid);
+        }
+    }
+
+    #[test]
+    fn the_id_ranges_travel_both_ways() {
+        let r = |base, size| IdRange { base, size };
+        let (ranges_a, ranges_b) = ([r(1000, 200_000)], [r(5, 1), r(300_000, 10)]);
+        for (a_ranges, b_ranges) in [
+            (&ranges_a[..], &ranges_b[..]),
+            (&[][..], &ranges_b[..]),
+            (&ranges_a[..], &[][..]),
+        ] {
+            let (a, b) = (
+                realm_with("A.TEST", None, a_ranges),
+                realm_with("B.TEST", Some("S-1-5-21-1-2-3"), b_ranges),
+            );
+            let dir = Trusts::default();
+            let b_anchor = *b.anchor.public().thumbprint();
+            let inv = Invitation::new("B.TEST", b_anchor).unwrap();
+            dir.add_trust_invitation(&inv.secret_hash().unwrap(), now() + 3600)
+                .unwrap();
+            let (req, pending) = request(
+                &verified(&b, &b_anchor),
+                &inv,
+                &a.server.as_partner(),
+                &a.server.delegation(),
+                &a.signing,
+            )
+            .unwrap();
+            let response = b.server.establish_trust(&req, &dir).unwrap();
+            let est = pending.finish(&response).unwrap();
+            assert_eq!(est.partner.ranges, b_ranges);
+            assert_eq!(dir.recorded.lock().unwrap()[0].0.ranges, a_ranges);
+        }
+    }
+
+    #[test]
+    fn bad_id_ranges_are_refused() {
+        let r = |base, size| IdRange { base, size };
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        let b_anchor = *b.anchor.public().thumbprint();
+        let too_many: Vec<_> = (0..=16).map(|i| r(1 + i * 10, 5)).collect();
+        for bad in [
+            vec![r(1, 0)],
+            vec![r(0, 5)],
+            vec![r(u32::MAX - 1, 2)],
+            vec![r(u32::MAX, 1)],
+            vec![r(10, 5), r(14, 5)],
+            vec![r(10, 5), r(10, 5)],
+            too_many,
+        ] {
+            let dir = Trusts::default();
+            let inv = Invitation::new("B.TEST", b_anchor).unwrap();
+            dir.add_trust_invitation(&inv.secret_hash().unwrap(), now() + 3600)
+                .unwrap();
+            let mut own = a.server.as_partner();
+            own.ranges = bad.clone();
+            let (req, _) = request(
+                &verified(&b, &b_anchor),
+                &inv,
+                &own,
+                &a.server.delegation(),
+                &a.signing,
+            )
+            .unwrap();
+            let refused = b.server.establish_trust(&req, &dir).is_err();
+            assert!(refused, "{bad:?}");
+            assert!(dir.recorded.lock().unwrap().is_empty(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_sid_is_refused() {
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        let dir = Trusts::default();
+        let b_anchor = *b.anchor.public().thumbprint();
+        let inv = Invitation::new("B.TEST", b_anchor).unwrap();
+        dir.add_trust_invitation(&inv.secret_hash().unwrap(), now() + 3600)
+            .unwrap();
+        let mut own = a.server.as_partner();
+        own.sid = Some("S-1-5-21-1-2-3,cn=evil".into());
+        let (req, _) = request(
+            &verified(&b, &b_anchor),
+            &inv,
+            &own,
+            &a.server.delegation(),
+            &a.signing,
+        )
+        .unwrap();
+        assert!(b.server.establish_trust(&req, &dir).is_err());
+        assert!(dir.recorded.lock().unwrap().is_empty());
     }
 
     #[test]

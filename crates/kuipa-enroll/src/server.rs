@@ -726,6 +726,19 @@ pub trait Directory {
         let _ = hash;
         Err("trusts are not supported by this directory".into())
     }
+    /// Reject changes to an existing trust's direction before establishing it.
+    ///
+    /// # Errors
+    ///
+    /// A conflicting direction or a directory failure.
+    fn check_trust_direction(
+        &self,
+        domain: &str,
+        direction: crate::trust::TrustDirection,
+    ) -> Result<(), DirectoryError> {
+        let _ = (domain, direction);
+        Ok(())
+    }
 
     /// Record a trust with `partner` and its shared `secret`: create the
     /// cross-realm Kerberos keys (FreeIPA's `trust-add --trust_secret`)
@@ -734,8 +747,13 @@ pub trait Directory {
     /// # Errors
     ///
     /// Any failure; by default trusts are not supported.
-    fn record_trust(&self, partner: &TrustedRealm, secret: &[u8]) -> Result<(), DirectoryError> {
-        let _ = (partner, secret);
+    fn record_trust(
+        &self,
+        partner: &TrustedRealm,
+        secret: &[u8],
+        direction: crate::trust::TrustDirection,
+    ) -> Result<(), DirectoryError> {
+        let _ = (partner, secret, direction);
         Err("trusts are not supported by this directory".into())
     }
 
@@ -748,6 +766,28 @@ pub trait Directory {
     fn update_trust(&self, partner: &TrustedRealm) -> Result<(), DirectoryError> {
         let _ = partner;
         Err("trusts are not supported by this directory".into())
+    }
+
+    /// This realm's domain SID (`S-1-5-21-…`), which a trusting realm
+    /// needs on its trusted domain object; `None` where the directory has
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// Any failure to read it.
+    fn domain_sid(&self) -> Result<Option<String>, DirectoryError> {
+        Ok(None)
+    }
+
+    /// This realm's local POSIX ID ranges, which a trusting realm needs
+    /// for the ID range of the trusted domain; none where the directory
+    /// has none.
+    ///
+    /// # Errors
+    ///
+    /// Any failure to read them.
+    fn id_ranges(&self) -> Result<Vec<crate::realm::IdRange>, DirectoryError> {
+        Ok(Vec::new())
     }
 
     /// The recorded trusted realms.
@@ -1486,6 +1526,8 @@ impl EnrollServer {
             return Ok(adv.clone());
         }
         let info = RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             anchors: published.anchors.clone(),
             heads: {
                 // HashMap order is arbitrary; sort so the same published
@@ -3345,6 +3387,8 @@ impl EnrollServer {
             // same anchors, as the advertisement carries them.
             heads: self.heads(),
             kdc_proxy: self.info.kdc_proxy.clone(),
+            sid: self.info.sid.clone(),
+            ranges: self.info.ranges.clone(),
         }
     }
 
@@ -3372,7 +3416,6 @@ impl EnrollServer {
         let ss = key.decapsulate(request.ciphertext())?;
         let t = request.transcript(self.keys.signing.public().thumbprint())?;
         let body = request.open(ss.as_ref(), &t)?;
-        directory.consume_trust_invitation(&trust::secret_hash(body.secret.as_ref())?)?;
         let partner = body.partner;
         if partner.realm != request.initiator() {
             return Err(Refusal::because("the request and its realm disagree"));
@@ -3389,8 +3432,13 @@ impl EnrollServer {
             ));
         }
         signer.verify_with_context(&t, trust::SIGN_CONTEXT, &body.signature)?;
+        directory.check_trust_direction(&partner.domain, request.direction())?;
+        directory.consume_trust_invitation(&trust::secret_hash(
+            body.secret.as_ref(),
+            request.direction(),
+        )?)?;
         let (response, secret) = request.respond(ss.as_ref(), &t, &self.as_partner())?;
-        directory.record_trust(&partner, secret.as_ref())?;
+        directory.record_trust(&partner, secret.as_ref(), request.direction())?;
         Ok(response)
     }
 

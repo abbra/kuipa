@@ -25,10 +25,15 @@
 //!   `cn=seal-limits,cn=kuipa,cn=etc,$SUFFIX`.
 //! * Trusts (§17.4), as the daemon: invitations and partners are values on
 //!   `cn=trusts,cn=kuipa,cn=etc,$SUFFIX`; an invitation is used up by
-//!   deleting its exact value, which only one server can do.  The
-//!   cross-realm `krbtgt` principals are added under
-//!   `cn=$REALM,cn=kerberos,$SUFFIX` and given keys from the trust secret
-//!   with `KEYTAB_GET` and a password, as `ipa-getkeytab -P` does.
+//!   deleting its exact value, which only one server can do.  The trust is
+//!   recorded as FreeIPA records an IPA-to-IPA trust, so that FreeIPA and
+//!   SSSD see it: a trusted domain object at
+//!   `cn=$DOMAIN,cn=ad,cn=trusts,$SUFFIX` (the secret as `ipaNTTrustAuth*`,
+//!   two-way, an `ipaTrustObject`) and the four cross-realm `krbtgt`
+//!   principals as its children, given keys from the trust secret with
+//!   `KEYTAB_GET` and a password, as `ipa-getkeytab -P` does (see
+//!   `ipa_trust.rs`).  The partner is also kept as JSON in
+//!   `ipaKUTrustedRealm`, for refreshes.
 
 use std::time::Duration;
 
@@ -54,6 +59,7 @@ use kuipa_ldap::{
 use native_ossl::util::SecretBuf;
 
 use crate::getkeytab::{self, JOIN_OID, KEYTAB_GET_OID};
+use crate::ipa_trust;
 
 /// Attribute holding registered escrow binding hashes (new schema).
 const ESCROW_ATTR: &str = "ipaKUEscrowBinding";
@@ -580,43 +586,118 @@ impl LdapDirectory {
             .unwrap_or_default())
     }
 
-    /// Add `principal` (in this realm's container) unless it exists, and
-    /// give it keys from `password`.
+    /// The gid of the fallback primary group of the local Samba domain
+    /// entry (`ipaNTFallbackPrimaryGroup`, as `ipasam` reads it), or 0
+    /// where there is none (no AD trust installed).
+    fn fallback_gid(&self, conn: &mut LdapConnection) -> Result<u32, DirectoryError> {
+        let domains = conn.search(
+            &self.cfg.basedn,
+            Scope::Subtree,
+            "(objectClass=ipaNTDomainAttrs)",
+            &["ipaNTFallbackPrimaryGroup"],
+        )?;
+        let Some(group) = domains
+            .iter()
+            .find_map(|d| d.first("ipaNTFallbackPrimaryGroup"))
+        else {
+            return Ok(0);
+        };
+        let groups = conn.search(group, Scope::Base, "(objectClass=*)", &["gidNumber"])?;
+        Ok(groups
+            .first()
+            .and_then(|g| g.first("gidNumber"))
+            .ok_or("the fallback primary group has no gidNumber")?
+            .parse()?)
+    }
+
+    /// Create the TDO at `dn`; one that exists (a renewed trust) has its
+    /// attributes replaced and its missing object classes added, as
+    /// FreeIPA's `_upsert_tdo` does.
+    fn upsert_tdo(
+        conn: &mut LdapConnection,
+        dn: &str,
+        attrs: &ipa_trust::Attrs,
+    ) -> Result<(), DirectoryError> {
+        let added: Vec<_> = attrs.iter().map(|(n, v)| Mod::add(n, v)).collect();
+        match conn.add_s(dn, &added) {
+            Err(e) if e.code() == Some(ALREADY_EXISTS) => {}
+            r => return Ok(r?),
+        }
+        let entries = conn.search(
+            dn,
+            Scope::Base,
+            "(objectClass=*)",
+            &["objectClass", "ipaNTTrustDirection"],
+        )?;
+        let entry = entries.first().ok_or("existing trust disappeared")?;
+        let expected = attrs
+            .iter()
+            .find(|(name, _)| *name == "ipaNTTrustDirection")
+            .and_then(|(_, values)| values.first())
+            .ok_or("missing trust direction")?;
+        if entry.first("ipaNTTrustDirection").map(str::as_bytes) != Some(expected.as_slice()) {
+            return Err("delete the existing trust before changing its direction".into());
+        }
+        let have: Vec<String> = entry
+            .values("objectClass")
+            .iter()
+            .map(|c| c.to_lowercase())
+            .collect();
+        let mut mods = Vec::new();
+        for (name, values) in attrs {
+            if *name == "objectClass" {
+                for class in values {
+                    let known = have.contains(&String::from_utf8_lossy(class).to_lowercase());
+                    if !known {
+                        mods.push(Mod::add(name, [class]));
+                    }
+                }
+            } else {
+                mods.push(Mod::replace(name, values));
+            }
+        }
+        Ok(conn.modify_s(dn, &mods)?)
+    }
+
+    /// Add the cross-realm principal `p` as a child of the TDO `tdo_dn`
+    /// and (re)set its keys from `password`.  An existing principal (a
+    /// renewed trust) gets a missing alias and its flags, as FreeIPA's
+    /// `_upsert_principal` does.
     fn cross_realm_principal(
         &self,
         conn: &mut LdapConnection,
-        principal: &str,
+        tdo_dn: &str,
+        p: &ipa_trust::TrustPrincipal,
         password: &[u8],
     ) -> Result<(), DirectoryError> {
-        let dn = format!(
-            "krbprincipalname={},cn={},cn=kerberos,{}",
-            dn_escape(principal),
-            dn_escape(&self.cfg.realm),
-            self.cfg.basedn
-        );
-        let added = conn.add_s(
-            &dn,
-            &[
-                Mod::add(
-                    "objectClass",
-                    [
-                        "top",
-                        "krbPrincipal",
-                        "krbPrincipalAux",
-                        "krbTicketPolicyAux",
-                    ],
-                ),
-                Mod::add("krbPrincipalName", [principal]),
-                Mod::add("krbCanonicalName", [principal]),
-            ],
-        );
-        // An existing principal (a renewed trust) gets new keys.
-        if let Err(e) = added
-            && e.code() != Some(ALREADY_EXISTS)
-        {
-            return Err(e.into());
+        let dn = format!("krbprincipalname={},{tdo_dn}", dn_escape(&p.name));
+        let attrs = ipa_trust::principal_attrs(p, &self.cfg.basedn);
+        let added: Vec<_> = attrs.iter().map(|(n, v)| Mod::add(n, v)).collect();
+        match conn.add_s(&dn, &added) {
+            Err(e) if e.code() == Some(ALREADY_EXISTS) => {
+                let have =
+                    conn.search(&dn, Scope::Base, "(objectClass=*)", &["krbPrincipalName"])?;
+                let mut mods = Vec::new();
+                if let Some(alias) = &p.alias
+                    && !have
+                        .first()
+                        .is_some_and(|e| e.values("krbPrincipalName").contains(alias))
+                {
+                    mods.push(Mod::add("krbPrincipalName", [alias]));
+                }
+                if p.disabled {
+                    mods.push(Mod::replace(
+                        "krbTicketFlags",
+                        [ipa_trust::KRB_DISALLOW_ALL_TIX],
+                    ));
+                }
+                if !mods.is_empty() {
+                    conn.modify_s(&dn, &mods)?;
+                }
+            }
+            r => r?,
         }
-        let request = getkeytab::encode_keys(principal, &self.enctypes, Some(password))?;
+        let request = getkeytab::encode_keys(&p.name, &self.enctypes, Some(password))?;
         conn.extended_operation(KEYTAB_GET_OID, Some(request.as_ref()))?;
         Ok(())
     }
@@ -1696,21 +1777,70 @@ impl Directory for LdapDirectory {
         }
         Ok(())
     }
+    fn check_trust_direction(
+        &self,
+        domain: &str,
+        direction: kuipa_enroll::trust::TrustDirection,
+    ) -> Result<(), DirectoryError> {
+        let dn = format!(
+            "cn={},cn=ad,cn=trusts,{}",
+            dn_escape(&domain.to_ascii_lowercase()),
+            self.cfg.basedn
+        );
+        let entries = self.service_conn()?.search_if_exists(
+            &dn,
+            Scope::Base,
+            "(objectClass=*)",
+            &["ipaNTTrustDirection"],
+        )?;
+        if let Some(entry) = entries.first() {
+            let expected = (direction as u8).to_string();
+            if entry.first("ipaNTTrustDirection") != Some(expected.as_str()) {
+                return Err("delete the existing trust before changing its direction".into());
+            }
+        }
+        Ok(())
+    }
 
     fn record_trust(
         &self,
         partner: &kuipa_enroll::realm::TrustedRealm,
         secret: &[u8],
+        direction: kuipa_enroll::trust::TrustDirection,
     ) -> Result<(), DirectoryError> {
         let password = kuipa_enroll::trust::secret_text(&SecretBuf::from_slice(secret));
         let mut conn = self.service_conn()?;
-        for principal in [
-            format!("krbtgt/{}@{}", partner.realm, self.cfg.realm),
-            format!("krbtgt/{}@{}", self.cfg.realm, partner.realm),
-        ] {
-            self.cross_realm_principal(&mut conn, &principal, password.as_ref())?;
+        let domain = partner.domain.to_ascii_lowercase();
+        let remote_flat = ipa_trust::make_netbios_name(&domain);
+        let tdo_dn = format!(
+            "cn={},cn=ad,cn=trusts,{}",
+            dn_escape(&domain),
+            self.cfg.basedn
+        );
+        let tdo = ipa_trust::tdo_attributes(
+            &domain,
+            &remote_flat,
+            std::str::from_utf8(password.as_ref())?,
+            self.fallback_gid(&mut conn)?,
+            partner.sid.as_deref(),
+            direction,
+            ipa_trust::fips_enabled(),
+            tang_pqc::now(),
+        );
+        Self::upsert_tdo(&mut conn, &tdo_dn, &tdo)?;
+        for p in ipa_trust::trust_principals(
+            &self.cfg.realm,
+            &ipa_trust::make_netbios_name(&self.cfg.realm),
+            &partner.realm,
+            &remote_flat,
+            direction,
+        ) {
+            self.cross_realm_principal(&mut conn, &tdo_dn, &p, password.as_ref())?;
         }
-        tracing::info!("cross-realm keys for {} created", partner.realm);
+        tracing::info!(
+            "trusted domain object and cross-realm keys for {} created",
+            partner.realm
+        );
         self.update_or_add(&mut conn, partner)
     }
 
@@ -1719,7 +1849,74 @@ impl Directory for LdapDirectory {
         partner: &kuipa_enroll::realm::TrustedRealm,
     ) -> Result<(), DirectoryError> {
         let mut conn = self.service_conn()?;
-        self.update_or_add(&mut conn, partner)
+        self.update_or_add(&mut conn, partner)?;
+        // A refresh may have learned the partner's domain SID: FreeIPA
+        // reads it from the TDO, which a trust made without it lacks.
+        if let Some(sid) = &partner.sid {
+            let tdo_dn = format!(
+                "cn={},cn=ad,cn=trusts,{}",
+                dn_escape(&partner.domain.to_ascii_lowercase()),
+                self.cfg.basedn
+            );
+            match conn.modify_s(&tdo_dn, &[Mod::replace("ipaNTTrustedDomainSID", [sid])]) {
+                Err(e) if e.code() == Some(NO_SUCH_OBJECT) => {}
+                r => r?,
+            }
+        }
+        Ok(())
+    }
+
+    fn domain_sid(&self) -> Result<Option<String>, DirectoryError> {
+        let dn = format!(
+            "cn={},cn=ad,cn=etc,{}",
+            dn_escape(&self.cfg.domain.to_ascii_lowercase()),
+            self.cfg.basedn
+        );
+        let entries = self.service_conn()?.search_if_exists(
+            &dn,
+            Scope::Base,
+            "(objectClass=*)",
+            &["ipaNTSecurityIdentifier"],
+        )?;
+        let Some(sid) = entries
+            .first()
+            .and_then(|e| e.first("ipaNTSecurityIdentifier"))
+        else {
+            return Ok(None);
+        };
+        if !kuipa_enroll::realm::is_domain_sid(sid) {
+            return Err(format!("{dn}: {sid:?} is not a domain SID").into());
+        }
+        Ok(Some(sid.to_owned()))
+    }
+
+    fn id_ranges(&self) -> Result<Vec<kuipa_enroll::realm::IdRange>, DirectoryError> {
+        let base = format!("cn=ranges,cn=etc,{}", self.cfg.basedn);
+        let entries = self.service_conn()?.search_if_exists(
+            &base,
+            Scope::OneLevel,
+            "(&(objectClass=ipaDomainIDRange)(ipaRangeType=ipa-local))",
+            &["ipaBaseID", "ipaIDRangeSize"],
+        )?;
+        let mut ranges: Vec<kuipa_enroll::realm::IdRange> = Vec::new();
+        for entry in &entries {
+            let number = |attr| entry.first(attr).and_then(|v| v.parse::<u32>().ok());
+            let range = number("ipaBaseID")
+                .zip(number("ipaIDRangeSize"))
+                .map(|(base, size)| kuipa_enroll::realm::IdRange { base, size })
+                .filter(|r| r.last().is_some());
+            if let Some(range) = range {
+                ranges.push(range);
+            } else {
+                tracing::warn!("{}: not a usable ID range; skipped", entry.dn);
+            }
+        }
+        ranges.sort_by_key(|r| r.base);
+        // Local ranges do not overlap in FreeIPA; advertise none rather
+        // than a set the partner would refuse as a whole.
+        kuipa_enroll::realm::check_ranges(&ranges)
+            .map_err(|e| format!("the local ID ranges of {base}: {e}"))?;
+        Ok(ranges)
     }
 
     fn trusted_realms(&self) -> Result<Vec<kuipa_enroll::realm::TrustedRealm>, DirectoryError> {

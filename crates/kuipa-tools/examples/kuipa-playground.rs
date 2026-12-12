@@ -604,6 +604,8 @@ fn start_trusted(
         retired: Vec::new(),
     };
     let info = RealmInfo {
+        sid: None,
+        ranges: Vec::new(),
         realm: TRUSTED_REALM.into(),
         domain: TRUSTED_DOMAIN.into(),
         basedn: "dc=b,dc=test".into(),
@@ -716,6 +718,8 @@ fn start_servers(
             retired: Vec::new(),
         };
         let info = RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             realm: REALM.into(),
             domain: DOMAIN.into(),
             basedn: "dc=example,dc=test".into(),
@@ -863,6 +867,8 @@ fn start_chain_servers(
             retired: Vec::new(),
         };
         let info = RealmInfo {
+            sid: None,
+            ranges: Vec::new(),
             realm: REALM.into(),
             domain: DOMAIN.into(),
             basedn: "dc=example,dc=test".into(),

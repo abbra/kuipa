@@ -95,15 +95,20 @@ is _JWK_ (from *kuipa-witness keygen*).  Served log heads then carry
 its cosignatures, posted to */ipa/ku/tlog/ID/cosign*.  Remove the
 *witness-THUMBPRINT.jwk* file from the key directory to stop.
 
-## trust-invitation [--days _N_] [--config _FILE_]
+## trust-invitation [--two-way] [--days _N_] [--config _FILE_]
 
 Invite another realm to trust this one; the invitation is valid _N_
-days (default 7, at most 400).
+days (default 7, at most 400). By default users of this realm can
+authenticate to the invited realm. Use *--two-way* to authorize both
+directions.
 
-## establish-trust --invitation-file _FILE_ --server _HOST_... [--config _FILE_]
+## establish-trust --invitation-file _FILE_ --server _HOST_... [--two-way] [--config _FILE_]
 
 Trust the realm that issued the invitation; _HOST_ names its servers,
-repeat one per server.
+repeat one per server. Use *--two-way* only when the invitation was
+issued with *--two-way*. The two options must agree. _FILE_ may be *-*
+to read the invitation from standard input. Delete an existing trust
+before changing its direction.
 
 ## tang-keygen [--config _FILE_]
 

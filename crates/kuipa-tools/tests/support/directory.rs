@@ -796,11 +796,19 @@ impl Directory for KdcDirectory {
 
     /// The cross-realm keys in this KDC, from the secret's text form, as
     /// `trust-add --trust_secret` would create them.
-    fn record_trust(&self, partner: &TrustedRealm, secret: &[u8]) -> Result<(), DirectoryError> {
+    fn record_trust(
+        &self,
+        partner: &TrustedRealm,
+        secret: &[u8],
+        direction: kuipa_enroll::trust::TrustDirection,
+    ) -> Result<(), DirectoryError> {
         let text =
             kuipa_enroll::trust::secret_text(&native_ossl::util::SecretBuf::from_slice(secret));
-        self.realm
-            .cross_realm(&partner.realm, std::str::from_utf8(text.as_ref())?);
+        self.realm.cross_realm(
+            &partner.realm,
+            std::str::from_utf8(text.as_ref())?,
+            direction,
+        );
         let mut trusts = self.trusts.lock().unwrap();
         trusts.retain(|t| t.realm != partner.realm);
         trusts.push(partner.clone());

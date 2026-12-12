@@ -236,16 +236,29 @@ impl Realm {
         self.kadmin(&["addprinc", "-pw", password, principal]);
     }
 
-    /// This KDC's half of a two-way trust with realm `partner`: both
-    /// cross-realm `krbtgt` principals, with keys derived from `secret`
-    /// (no spaces).  Both realms doing this with the same secret is what
-    /// FreeIPA's `trust-add --trust_secret` does (DESIGN §17.4).
-    pub(crate) fn cross_realm(&self, partner: &str, secret: &str) {
-        for principal in [
-            format!("krbtgt/{partner}@{}", self.name),
-            format!("krbtgt/{}@{partner}", self.name),
-        ] {
-            self.kadmin(&["addprinc", "-pw", secret, &principal]);
+    /// Install this KDC's cross-realm keys for the local trust direction.
+    pub(crate) fn cross_realm(
+        &self,
+        partner: &str,
+        secret: &str,
+        direction: kuipa_enroll::trust::TrustDirection,
+    ) {
+        use kuipa_enroll::trust::TrustDirection;
+        if direction != TrustDirection::Inbound {
+            self.kadmin(&[
+                "addprinc",
+                "-pw",
+                secret,
+                &format!("krbtgt/{partner}@{}", self.name),
+            ]);
+        }
+        if direction != TrustDirection::Outbound {
+            self.kadmin(&[
+                "addprinc",
+                "-pw",
+                secret,
+                &format!("krbtgt/{}@{partner}", self.name),
+            ]);
         }
     }
 
