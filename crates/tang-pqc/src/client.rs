@@ -283,14 +283,14 @@ impl Binding {
     /// Encode for storage.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(BINDING_MAGIC)
-            .u8(self.alg.id())
+        let mut w = Writer::new(BINDING_MAGIC);
+        w.u8(self.alg.id())
             .fixed(self.kid.as_bytes())
             .fixed(self.signing_thumbprint.as_bytes())
             .bytes(&self.ciphertext)
             .fixed(&self.share)
-            .fixed(&self.confirm)
-            .finish()
+            .fixed(&self.confirm);
+        w.finish()
     }
 
     /// The suite hash of the binding's ciphertext (SHA-256 for ML-KEM-768,
@@ -366,7 +366,7 @@ impl PendingRecovery<'_> {
     /// [`Error::RecoveryFailed`] if the response is not for this request, was
     /// tampered with, or came from a server without the right exchange key.
     pub fn finish(self, response: &RecoveryResponse) -> Result<Key> {
-        let shared_secret = protocol::open_response(self.response_key.as_ref(), response)?;
+        let shared_secret = protocol::open_response(self.response_key, response)?;
         let (key, confirm) = derive(shared_secret.as_ref(), self.binding)?;
         if ct_eq(&confirm, &self.binding.confirm) {
             Ok(key)

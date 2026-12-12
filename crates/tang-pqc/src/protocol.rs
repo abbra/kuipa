@@ -57,12 +57,12 @@ impl RecoveryRequest {
     /// Encode for transport.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(REQUEST_MAGIC)
-            .u8(self.alg.id())
+        let mut w = Writer::new(REQUEST_MAGIC);
+        w.u8(self.alg.id())
             .fixed(self.kid.as_bytes())
             .bytes(&self.transport)
-            .bytes(&self.sealed)
-            .finish()
+            .bytes(&self.sealed);
+        w.finish()
     }
 
     /// Decode from transport.
@@ -103,7 +103,9 @@ impl RecoveryResponse {
     /// Encode for transport.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(RESPONSE_MAGIC).bytes(&self.sealed).finish()
+        let mut w = Writer::new(RESPONSE_MAGIC);
+        w.bytes(&self.sealed);
+        w.finish()
     }
 
     /// Decode from transport.
@@ -202,15 +204,20 @@ pub(crate) fn seal_request(
     let request = RecoveryRequest {
         alg: exchange.alg(),
         kid: *exchange.kid(),
-        sealed: primitives::seal(request_key.as_ref(), ciphertext)?.into(),
+        sealed: primitives::OneShotKey::try_new(request_key)?
+            .seal(ciphertext)?
+            .into(),
         transport: transport.into(),
     };
     Ok((request, response_key))
 }
 
 /// Client: recover the shared secret from the server's response.
-pub(crate) fn open_response(response_key: &[u8], response: &RecoveryResponse) -> Result<SecretBuf> {
-    let shared_secret = primitives::open(response_key, &response.sealed)?;
+pub(crate) fn open_response(
+    response_key: SecretBuf,
+    response: &RecoveryResponse,
+) -> Result<SecretBuf> {
+    let shared_secret = primitives::OneShotKey::try_new(response_key)?.open(&response.sealed)?;
     if shared_secret.len() == SS_LEN {
         Ok(shared_secret)
     } else {
@@ -222,9 +229,10 @@ impl RecoveryRequest {
     /// Open this request with `key`, the exchange key it names, in the
     /// protocol `domain` the binding was provisioned under.
     ///
-    /// Servers that authorise requests themselves open the request, check
-    /// [`OpenedRequest::ciphertext_hash`], then
-    /// [`respond`](OpenedRequest::respond).
+    /// Servers that authorise requests by application data open the request,
+    /// call [`OpenedRequest::verify_commitment`], then
+    /// [`OpenedRequest::respond`].  Plain Tang servers call
+    /// [`OpenedRequest::respond_uncommitted`] (or [`Self::respond`]).
     ///
     /// # Errors
     ///
@@ -246,7 +254,8 @@ impl RecoveryRequest {
         )?;
         // A modified `ct_t` decapsulates to a pseudorandom secret (implicit
         // rejection), so this also catches transport tampering.
-        let ciphertext = primitives::open(request_key.as_ref(), &self.sealed)
+        let ciphertext = primitives::OneShotKey::try_new(request_key)?
+            .open(&self.sealed)
             .map_err(|_| Error::Malformed("recovery request"))?;
         if ciphertext.len() != self.alg.ciphertext_len() {
             return Err(Error::Malformed("recovery request"));
@@ -255,12 +264,13 @@ impl RecoveryRequest {
             key,
             domain,
             ciphertext: ciphertext.as_ref().into(),
-            response_key,
+            response_key: primitives::OneShotKey::try_new(response_key)?,
+            state: Unchecked,
         })
     }
 
-    /// Answer this request: [`open`](Self::open) followed by
-    /// [`OpenedRequest::respond`].
+    /// Answer this request without a commitment check: [`open`](Self::open)
+    /// followed by [`OpenedRequest::respond_uncommitted`].
     ///
     /// [`Server::recover`](crate::Server::recover) does this for Tang.
     ///
@@ -268,20 +278,33 @@ impl RecoveryRequest {
     ///
     /// As for those.
     pub fn respond(&self, key: &ExchangeKeyPair, domain: Domain) -> Result<RecoveryResponse> {
-        self.open(key, domain)?.respond()
+        self.open(key, domain)?.respond_uncommitted()
     }
+}
+
+/// Typestate marker for an [`OpenedRequest`] whose application-data commitment
+/// has not been verified.
+pub struct Unchecked;
+
+/// Typestate marker for an [`OpenedRequest`] whose commitment verified, holding
+/// the already-decapsulated shared secret so [`OpenedRequest::respond`] does
+/// not decapsulate twice.
+pub struct CommitmentVerified {
+    shared_secret: SecretBuf,
 }
 
 /// A recovery request opened by the server: the binding's ciphertext is
 /// known, and the response is not yet sent.
-pub struct OpenedRequest<'k> {
+#[must_use]
+pub struct OpenedRequest<'k, S = Unchecked> {
     key: &'k ExchangeKeyPair,
     domain: Domain,
     ciphertext: Box<[u8]>,
-    response_key: SecretBuf,
+    response_key: primitives::OneShotKey,
+    state: S,
 }
 
-impl OpenedRequest<'_> {
+impl<S> OpenedRequest<'_, S> {
     /// The suite hash of the binding ciphertext (SHA-256 for ML-KEM-768,
     /// SHA-384 for ML-KEM-1024), matching
     /// [`Binding::ciphertext_hash`](crate::Binding::ciphertext_hash), so a
@@ -293,7 +316,9 @@ impl OpenedRequest<'_> {
     pub fn ciphertext_hash(&self) -> Result<Vec<u8>> {
         primitives::digest(self.key.public().alg().hash(), &[&self.ciphertext])
     }
+}
 
+impl<'k> OpenedRequest<'k, Unchecked> {
     /// Check that `tag` commits this binding to `data`: the tag
     /// [`Advertisement::provision_committed`](crate::Advertisement::provision_committed)
     /// returned for the same data.  Without it a server that authorises by
@@ -301,11 +326,19 @@ impl OpenedRequest<'_> {
     /// a client could present someone else's binding under data it is
     /// authorised for.
     ///
+    /// Advances the request into the [`CommitmentVerified`] state so
+    /// [`respond`](OpenedRequest::respond) can be called without decapsulating
+    /// a second time.
+    ///
     /// # Errors
     ///
     /// [`Error::CommitmentMismatch`], [`Error::DisabledBySystemPolicy`] or
     /// an OpenSSL error.
-    pub fn verify_commitment(&self, data: &[u8], tag: &[u8; 32]) -> Result<()> {
+    pub fn verify_commitment(
+        self,
+        data: &[u8],
+        tag: &[u8; 32],
+    ) -> Result<OpenedRequest<'k, CommitmentVerified>> {
         let alg = self.key.public().alg();
         let shared_secret = self.key.decapsulate(&self.ciphertext)?;
         let expected = commitment(
@@ -317,27 +350,50 @@ impl OpenedRequest<'_> {
             data,
         )?;
         if ct_eq(&expected, tag) {
-            Ok(())
+            Ok(OpenedRequest {
+                key: self.key,
+                domain: self.domain,
+                ciphertext: self.ciphertext,
+                response_key: self.response_key,
+                state: CommitmentVerified { shared_secret },
+            })
         } else {
             Err(Error::CommitmentMismatch)
         }
     }
 
     /// Decapsulate the binding ciphertext and seal the shared secret for the
-    /// client.
+    /// client without checking a commitment.  Intended for plain Tang servers
+    /// or registration-only authorization.
     ///
     /// # Errors
     ///
     /// [`Error::DisabledBySystemPolicy`] or an OpenSSL error.
-    pub fn respond(self) -> Result<RecoveryResponse> {
+    pub fn respond_uncommitted(self) -> Result<RecoveryResponse> {
         let shared_secret = self.key.decapsulate(&self.ciphertext)?;
         Ok(RecoveryResponse {
-            sealed: primitives::seal(self.response_key.as_ref(), shared_secret.as_ref())?.into(),
+            sealed: self.response_key.seal(shared_secret.as_ref())?.into(),
         })
     }
 }
 
-impl fmt::Debug for OpenedRequest<'_> {
+impl OpenedRequest<'_, CommitmentVerified> {
+    /// Seal the verified binding's shared secret for the client.
+    ///
+    /// # Errors
+    ///
+    /// An OpenSSL error.
+    pub fn respond(self) -> Result<RecoveryResponse> {
+        Ok(RecoveryResponse {
+            sealed: self
+                .response_key
+                .seal(self.state.shared_secret.as_ref())?
+                .into(),
+        })
+    }
+}
+
+impl<S> fmt::Debug for OpenedRequest<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenedRequest")
             .field("kid", self.key.public().kid())
