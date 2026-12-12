@@ -1826,13 +1826,9 @@ fn tang_recover(
 }
 
 /// The clevis configuration pinning Tang at `url` with the key `thp`.
-fn tang_pin(url: &str, thp: &tang_pqc::Thumbprint) -> tang_pqc_clevis::Config {
-    tang_pqc_clevis::Config {
-        url: format!("{url}/ipa/ku/tang"),
-        thp: Some(thp.to_string()),
-        adv: None,
-        ca: None,
-    }
+fn tang_pin(url: &str, thp: &tang_pqc::Thumbprint) -> tang_pqc_clevis::EncryptConfig {
+    let endpoint = tang_pqc_clevis::Endpoint::new(format!("{url}/ipa/ku/tang"), None).unwrap();
+    tang_pqc_clevis::EncryptConfig::new(endpoint, *thp)
 }
 
 #[test]
