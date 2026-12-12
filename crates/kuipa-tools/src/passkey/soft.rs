@@ -14,7 +14,9 @@ use std::sync::Mutex;
 
 use kuipa_enroll::passkey::Algorithm;
 use kuipa_enroll::passkey::soft::SoftAuthenticator;
-use kuipa_fido2::{Assertion, AssertionRequest, Credential, CredentialRequest};
+use kuipa_fido2::{
+    Assertion, AssertionRequest, CoseAlg, Credential, CredentialRequest, UserVerification,
+};
 use native_ossl::util::SecretBuf;
 use serde_json::{Value, json};
 
@@ -156,11 +158,21 @@ impl SoftFido2 {
     }
 }
 
-impl Authenticator for SoftFido2 {
-    fn assert(&self, req: &AssertionRequest<'_>, pin: Option<&str>) -> Result<Assertion, Error> {
+impl SoftFido2 {
+    fn run_assert(
+        &self,
+        req: &AssertionRequest<'_>,
+        uv_req: UserVerification<'_>,
+        hmac_salt: Option<&[u8; 32]>,
+    ) -> Result<(Assertion, Option<SecretBuf>), Error> {
         let mut state = self.lock();
+        let (require_uv, pin) = match uv_req {
+            UserVerification::Discouraged => (false, None),
+            UserVerification::Required => (true, None),
+            UserVerification::Pin(p) => (true, Some(p)),
+        };
         let uv = Self::verify(&state, pin)?;
-        if req.user_verification && !uv {
+        if require_uv && !uv {
             return Err("software security key: FIDO_ERR_PIN_REQUIRED".into());
         }
         let (_, cred) = state
@@ -174,12 +186,12 @@ impl Authenticator for SoftFido2 {
             rp_id = req.rp_id,
             alg = cred.alg().name(),
             user_verified = uv,
-            hmac_secret = req.hmac_salt.is_some(),
+            hmac_secret = hmac_salt.is_some(),
             "software security key touched"
         );
         let flags = 0x01 | if uv { 0x04 } else { 0 };
         let a = cred.assert_with(req.rp_id, req.client_data_hash, flags);
-        let hmac_secret = req.hmac_salt.map(|salt| {
+        let hmac_secret = hmac_salt.map(|salt| {
             let mut out = cred.hmac_secret(salt);
             if uv {
                 // CredRandomWithUV differs from CredRandomWithoutUV.
@@ -191,12 +203,37 @@ impl Authenticator for SoftFido2 {
         });
         state.touches += 1;
         self.save(&state)?;
-        Ok(Assertion {
-            credential_id: a.credential_id,
-            authenticator_data: a.authenticator_data,
-            signature: a.signature,
+        Ok((
+            Assertion {
+                credential_id: a.credential_id,
+                authenticator_data: a.authenticator_data,
+                signature: a.signature,
+            },
             hmac_secret,
-        })
+        ))
+    }
+}
+
+impl Authenticator for SoftFido2 {
+    fn assert(
+        &self,
+        req: &AssertionRequest<'_>,
+        uv: UserVerification<'_>,
+    ) -> Result<Assertion, Error> {
+        Ok(self.run_assert(req, uv, None)?.0)
+    }
+
+    fn assert_hmac(
+        &self,
+        req: &AssertionRequest<'_>,
+        salt: &[u8; 32],
+        uv: UserVerification<'_>,
+    ) -> Result<(Assertion, SecretBuf), Error> {
+        let (assertion, secret) = self.run_assert(req, uv, Some(salt))?;
+        Ok((
+            assertion,
+            secret.ok_or("software security key: missing hmac-secret")?,
+        ))
     }
 
     fn make_credential(
@@ -209,7 +246,7 @@ impl Authenticator for SoftFido2 {
         let alg = req
             .algorithms
             .iter()
-            .find_map(|&c| Algorithm::from_cose(i64::from(c)))
+            .find_map(|&c| Algorithm::from_cose(i64::from(c.id())))
             .ok_or("software security key: FIDO_ERR_UNSUPPORTED_ALGORITHM")?;
         tracing::info!(
             rp_id = req.rp_id,
@@ -223,7 +260,7 @@ impl Authenticator for SoftFido2 {
         self.save(&state)?;
         Ok(Credential {
             id,
-            alg: i32::try_from(alg.cose()).unwrap_or_default(),
+            alg: CoseAlg::try_from(i32::try_from(alg.cose()).unwrap_or_default())?,
         })
     }
 }
@@ -246,14 +283,23 @@ mod tests {
             rp_id: "example.test",
             client_data_hash: &cdh,
             allow: &[],
-            user_verification: true,
-            hmac_salt: Some(&cdh),
         };
-        assert!(again.assert(&req, None).is_err(), "the PIN is required");
-        assert!(again.assert(&req, Some("0000")).is_err(), "a wrong PIN");
-        let a = again.assert(&req, Some("1234")).unwrap();
+        assert!(
+            again
+                .assert_hmac(&req, &cdh, UserVerification::Required)
+                .is_err(),
+            "the PIN is required"
+        );
+        assert!(
+            again
+                .assert_hmac(&req, &cdh, UserVerification::Pin("0000"))
+                .is_err(),
+            "a wrong PIN"
+        );
+        let (a, _secret) = again
+            .assert_hmac(&req, &cdh, UserVerification::Pin("1234"))
+            .unwrap();
         assert_eq!(a.authenticator_data[32], 0x05);
-        assert!(a.hmac_secret.is_some());
         assert_eq!(SoftFido2::open(&path).unwrap().touches(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
