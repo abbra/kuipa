@@ -8,12 +8,12 @@
 //! recipient = set(4, BE) ‖ kid(32) ‖ ct(len-prefixed) ‖ wrap(len-prefixed)
 //! ```
 //!
-//! * `wrap` is the file key `K` under `primitives::seal` with a key from the
-//!   recipient's encapsulation, as a device delivery (`IPDD`) is.
+//! * `wrap` is the file key `K` under [`primitives::OneShotKey::seal`] with a
+//!   key from the recipient's encapsulation, as a device delivery (`IPDD`) is.
 //! * The data key and the 4-byte nonce prefix come from `K` and the header's
-//!   digest. Each chunk is [`primitives::seal_chunk`] with the header as
-//!   associated data and a last flag, so a dropped recipient, a reordered or
-//!   truncated chunk, or an extended stream all fail.
+//!   digest. Each chunk is sealed with [`primitives::ChunkSealer`] with the
+//!   header as associated data and a last flag, so a dropped recipient, a
+//!   reordered or truncated chunk, or an extended stream all fail.
 //! * A chunk holds `1 << chunk_log2` plaintext bytes, and only the last may
 //!   hold fewer, or none (an empty stream is one empty last chunk).
 
@@ -93,26 +93,26 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
     Ok(n)
 }
 
-/// Hand `each` the chunks of `input` of `size` bytes, with their counter and
-/// whether each is the last.  One byte of lookahead tells that.
-fn for_chunks(
+/// Hand chunks of `input` of `size` bytes to `on_chunk`, and the final chunk
+/// (of `<= size` bytes) to `on_final`.  One byte of lookahead tells that.
+fn stream_chunks<S>(
     mut input: impl Read,
     size: usize,
-    mut each: impl FnMut(u64, bool, &[u8]) -> Result<()>,
+    mut state: S,
+    mut on_chunk: impl FnMut(&mut S, &[u8]) -> Result<()>,
+    on_final: impl FnOnce(S, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut buf = vec![0u8; size + 1];
     let mut carry = 0;
-    for counter in 0u64.. {
+    loop {
         let got = carry + fill(&mut input, &mut buf[carry..])?;
-        let last = got <= size;
-        each(counter, last, &buf[..got.min(size)])?;
-        if last {
-            break;
+        if got <= size {
+            return on_final(state, &buf[..got]);
         }
+        on_chunk(&mut state, &buf[..size])?;
         buf[0] = buf[size];
         carry = 1;
     }
-    Ok(())
 }
 
 /// Seal `input` to every recipient, writing the container to `out`.
@@ -141,8 +141,9 @@ pub fn seal_stream(
     for r in recipients {
         let (ct, secret) = r.key.encapsulate()?;
         let kid = r.key.kid().as_bytes();
-        let kek = wrap_key(secret.as_ref(), kid, &ct, r.key.alg())?;
-        let wrap = primitives::seal(kek.as_ref(), k.as_ref())?;
+        let kek =
+            primitives::OneShotKey::try_new(wrap_key(secret.as_ref(), kid, &ct, r.key.alg())?)?;
+        let wrap = kek.seal(k.as_ref())?;
         w.fixed(&r.set.to_be_bytes())
             .fixed(kid)
             .bytes(&ct)
@@ -156,10 +157,14 @@ pub fn seal_stream(
     out.write_all(&len.to_be_bytes())?;
     out.write_all(&header)?;
 
-    for_chunks(input, 1usize << chunk_log2, |counter, last, chunk| {
-        let sealed = primitives::seal_chunk(key.as_ref(), &prefix, counter, &header, last, chunk)?;
-        Ok(out.write_all(&sealed)?)
-    })?;
+    let sealer = primitives::ChunkSealer::new(key, prefix, header)?;
+    stream_chunks(
+        input,
+        1usize << chunk_log2,
+        (sealer, &mut out),
+        |(sealer, out), chunk| Ok(out.write_all(&sealer.seal_next(chunk)?)?),
+        |(sealer, out), chunk| Ok(out.write_all(&sealer.seal_final(chunk)?)?),
+    )?;
     Ok(out.flush()?)
 }
 
@@ -211,17 +216,21 @@ pub fn open_stream(key: &ExchangeKeyPair, mut input: impl Read, mut out: impl Wr
     let (kid, ct, wrap, alg) = mine.ok_or(Error::WrongRecipient)?;
 
     let secret = key.decapsulate(ct)?;
-    let kek = wrap_key(secret.as_ref(), &kid, ct, alg)?;
-    let k = primitives::open(kek.as_ref(), wrap).map_err(|_| Error::BadResponse)?;
+    let kek = primitives::OneShotKey::try_new(wrap_key(secret.as_ref(), &kid, ct, alg)?)?;
+    let k = kek.open(wrap).map_err(|_| Error::BadResponse)?;
     let (dkey, prefix) = data_key(k.as_ref(), &header, data_hash(algs))?;
 
-    for_chunks(
+    let opener = primitives::ChunkOpener::new(dkey, prefix, header)?;
+    stream_chunks(
         input,
         (1usize << chunk_log2) + primitives::TAG_LEN,
-        |counter, last, chunk| {
-            let plain =
-                primitives::open_chunk(dkey.as_ref(), &prefix, counter, &header, last, chunk)
-                    .map_err(|_| Error::BadResponse)?;
+        (opener, &mut out),
+        |(opener, out), chunk| {
+            let plain = opener.open_next(chunk).map_err(|_| Error::BadResponse)?;
+            Ok(out.write_all(plain.as_ref())?)
+        },
+        |(opener, out), chunk| {
+            let plain = opener.open_final(chunk).map_err(|_| Error::BadResponse)?;
             Ok(out.write_all(plain.as_ref())?)
         },
     )?;
