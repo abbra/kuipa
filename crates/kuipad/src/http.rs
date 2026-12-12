@@ -54,7 +54,7 @@ pub struct App {
     /// The post-quantum Tang server, if this server has Tang keys (§11.5).
     pub tang: Option<Arc<Tang>>,
     /// The `keys` operation's handlers and audit, if enabled (§18.5).
-    pub keys: Option<Arc<crate::keys::Keys>>,
+    pub keys: Option<Arc<crate::keys::KeysBackend>>,
     /// This server's transparency log, if it keeps one (`DESIGN-tlog.md`).
     pub ledger: Option<Arc<crate::ledger::FileLedger>>,
 }
@@ -98,7 +98,7 @@ impl App {
 
     /// Serve the `keys` operation, if `keys` is enabled.
     #[must_use]
-    pub fn with_keys(mut self, keys: Option<Arc<crate::keys::Keys>>) -> Self {
+    pub fn with_keys(mut self, keys: Option<Arc<crate::keys::KeysBackend>>) -> Self {
         self.keys = keys;
         self
     }
@@ -579,23 +579,31 @@ async fn exchange(
         return status.into_response();
     }
     let fqdn = request.fqdn().to_owned();
-    if guessable && app.limiter.host_open(&fqdn).is_err() {
-        tracing::warn!("{what}: rate limited (host)");
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
-    let limiter_app = app.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        app.server
-            .handle(&request, &*app.directory)
-            .map(|r| r.to_bytes())
-            .map_err(|e| (e.is_unavailable(), e.to_string()))
+    let gate = if guessable {
+        let Ok(g) = app.limiter.gate_host(fqdn) else {
+            tracing::warn!("{what}: rate limited (host)");
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        Some(g)
+    } else {
+        None
+    };
+    let result = tokio::task::spawn_blocking({
+        let app = app.clone();
+        move || {
+            app.server
+                .handle(&request, &*app.directory)
+                .map(|r| r.to_bytes())
+                .map_err(|e| (e.is_unavailable(), e.to_string()))
+        }
     })
     .await;
     // A voucher's home server that could not be asked is not the client's
     // fault: no charge, and a `503` that tells it to retry.
-    let unavailable = matches!(result, Ok(Err((true, _))));
-    if guessable && !unavailable && !matches!(result, Ok(Ok(_))) {
-        limiter_app.limiter.charge_host(&fqdn);
+    if matches!(result, Ok(Ok(_) | Err((true, _))))
+        && let Some(gate) = gate
+    {
+        gate.disarm();
     }
     match result {
         Ok(Ok(body)) => {
