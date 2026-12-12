@@ -620,6 +620,25 @@ impl LdapDirectory {
             .parse()?)
     }
 
+    /// The `NetBIOS` name of the local domain, as stored in its Samba domain
+    /// entry (`ipaNTFlatName`, which an administrator may have chosen), or
+    /// the one IPA would derive from the realm where there is no such entry.
+    fn local_flat_name(&self, conn: &mut LdapConnection) -> Result<String, DirectoryError> {
+        let domains = conn.search(
+            &self.cfg.basedn,
+            Scope::Subtree,
+            "(objectClass=ipaNTDomainAttrs)",
+            &["ipaNTFlatName"],
+        )?;
+        Ok(domains
+            .iter()
+            .find_map(|d| d.first("ipaNTFlatName"))
+            .map_or_else(
+                || ipa_trust::make_netbios_name(&self.cfg.realm),
+                str::to_owned,
+            ))
+    }
+
     /// Create the TDO at `dn`; one that exists (a renewed trust) has its
     /// attributes replaced and its missing object classes added, as
     /// FreeIPA's `_upsert_tdo` does.
@@ -1848,9 +1867,10 @@ impl Directory for LdapDirectory {
             unix_time: tang_pqc::now(),
         });
         Self::upsert_tdo(&mut conn, &tdo_dn, &tdo)?;
+        let local_flat = self.local_flat_name(&mut conn)?;
         for p in ipa_trust::trust_principals(
             &self.cfg.realm,
-            &ipa_trust::make_netbios_name(&self.cfg.realm),
+            &local_flat,
             &partner.realm,
             &remote_flat,
             direction,
