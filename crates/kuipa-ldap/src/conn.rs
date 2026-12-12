@@ -12,9 +12,10 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::time::Duration;
 
 use libc::{c_char, c_int, c_void, timeval};
@@ -33,6 +34,38 @@ pub enum Tls<'a> {
     /// STARTTLS, verified against the PEM CA file at this path.
     CaFile(&'a Path),
 }
+
+/// Structured LDAP endpoint that makes contradictory URI/TLS combinations
+/// unrepresentable.
+#[derive(Debug, Clone, Copy)]
+pub enum Endpoint<'a> {
+    /// Local Unix-domain socket (`ldapi://...`).
+    Ldapi(&'a str),
+    /// Plaintext `ldap://` without STARTTLS (e.g. for GSSAPI binds).
+    LdapPlain(&'a str),
+    /// `ldap://` upgraded with STARTTLS.
+    LdapStartTls {
+        /// Host/port authority without scheme (e.g. `"ipa1.example.test:389"`).
+        authority: &'a str,
+        /// Optional PEM CA file; `None` uses the system trust store.
+        ca_file: Option<&'a Path>,
+    },
+    /// Implicit TLS (`ldaps://`).
+    Ldaps {
+        /// Host/port authority without scheme (e.g. `"ipa1.example.test:636"`).
+        authority: &'a str,
+        /// Optional PEM CA file; `None` uses the system trust store.
+        ca_file: Option<&'a Path>,
+    },
+}
+
+/// Typestate marker for an opened but not yet authenticated [`LdapConnection`].
+#[derive(Debug)]
+pub struct Unbound;
+
+/// Typestate marker for an authenticated [`LdapConnection`].
+#[derive(Debug)]
+pub struct Bound;
 
 // ── SASL interact callback ────────────────────────────────────────────────────
 
@@ -92,38 +125,67 @@ pub(crate) unsafe extern "C" fn sasl_interact_gssapi(
 
 // ── LdapConnection ────────────────────────────────────────────────────────────
 
-/// A synchronous LDAP session handle.
+/// A synchronous LDAP session handle parameterized by authentication state
+/// ([`Unbound`] or [`Bound`]).
 ///
-/// The connection is opened immediately on construction.  Use [`Auth::Simple`]
-/// or [`Auth::Gssapi`] to authenticate before calling [`search`][Self::search].
+/// [`LdapConnection::connect`] returns `LdapConnection<Unbound>`.  Calling
+/// [`bind`](LdapConnection::bind) or
+/// [`bind_with_s4u_cred`](LdapConnection::bind_with_s4u_cred) consumes the
+/// unbound handle and returns `LdapConnection<Bound>`, which exposes directory
+/// operations (`search`, `modify_s`, `add_s`, `delete_s`, `extended_operation`).
 ///
 /// The underlying `LDAP *` handle is freed (via `ldap_unbind_ext_s`) when this
 /// value is dropped, even if no explicit `unbind` call was made.
 #[derive(Debug)]
-pub struct LdapConnection {
+pub struct LdapConnection<S = Bound> {
     /// Raw `OpenLDAP` session pointer.  Always non-null after construction.
-    ld: *mut LDAP,
+    ld: NonNull<LDAP>,
+    _state: PhantomData<S>,
 }
 
 // SAFETY: OpenLDAP connections use a single connection handle internally; we
 // never share a raw *mut LDAP between threads — the caller must ensure the
 // connection is used from one thread at a time (or inside spawn_blocking).
 // Making the type Send allows moving it into a blocking task.
-unsafe impl Send for LdapConnection {}
+unsafe impl<S> Send for LdapConnection<S> {}
 
-impl Drop for LdapConnection {
+impl<S> Drop for LdapConnection<S> {
     fn drop(&mut self) {
         // ldap_unbind_ext_s always succeeds for session teardown; the return
         // value is discarded intentionally.
         // SAFETY: self.ld is always non-null after construction (guaranteed by connect); ldap_unbind_ext_s is valid to call exactly once on a live LDAP*.
         unsafe {
-            ffi::ldap_unbind_ext_s(self.ld, ptr::null_mut(), ptr::null_mut());
+            ffi::ldap_unbind_ext_s(self.ld.as_ptr(), ptr::null_mut(), ptr::null_mut());
         }
     }
 }
 
-impl LdapConnection {
-    // ── Constructor ───────────────────────────────────────────────────────────
+impl LdapConnection<Unbound> {
+    // ── Constructors ──────────────────────────────────────────────────────────
+
+    /// Open an LDAP connection from a structured [`Endpoint`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`connect`](Self::connect).
+    pub fn connect_endpoint(
+        endpoint: Endpoint<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<Self, LdapError> {
+        let (uri, tls) = match endpoint {
+            Endpoint::Ldapi(uri) => (uri.to_owned(), Tls::Off),
+            Endpoint::LdapPlain(authority) => (format!("ldap://{authority}"), Tls::Off),
+            Endpoint::LdapStartTls { authority, ca_file } => (
+                format!("ldap://{authority}"),
+                ca_file.map_or(Tls::StartTls, Tls::CaFile),
+            ),
+            Endpoint::Ldaps { authority, ca_file } => (
+                format!("ldaps://{authority}"),
+                ca_file.map_or(Tls::StartTls, Tls::CaFile),
+            ),
+        };
+        Self::connect(&uri, tls, timeout)
+    }
 
     /// Open an LDAP connection to `uri` (e.g. `"ldap://host:389"` or
     /// `"ldaps://host:636"`).
@@ -154,16 +216,30 @@ impl LdapConnection {
         // SAFETY: uri_c is a valid NUL-terminated C string produced by CString::new; ldap_initialize writes into &mut ld which is properly initialised to null.
         let rc = unsafe { ffi::ldap_initialize(&raw mut ld, uri_c.as_ptr()) };
         check(rc, "ldap_initialize")?;
+        let Some(ld) = NonNull::new(ld) else {
+            return Err(LdapError::Protocol {
+                code: -1,
+                msg: "ldap_initialize returned a null handle".into(),
+            });
+        };
 
         // Wrap immediately so Drop (ldap_unbind_ext_s) runs on all error paths below.
-        let conn = Self { ld };
+        let conn = Self {
+            ld,
+            _state: PhantomData,
+        };
+        conn.configure_protocol(timeout)?;
+        conn.configure_tls(tls, starttls)?;
+        Ok(conn)
+    }
 
+    fn configure_protocol(&self, timeout: Option<Duration>) -> Result<(), LdapError> {
         // Enforce LDAPv3.
         let v3: c_int = 3;
-        // SAFETY: conn.ld is non-null (ldap_initialize returned LDAP_SUCCESS above); v3 is a stack-allocated c_int whose address is valid for the duration of this call.
+        // SAFETY: self.ld is non-null (ldap_initialize returned LDAP_SUCCESS above); v3 is a stack-allocated c_int whose address is valid for the duration of this call.
         let rc = unsafe {
             ffi::ldap_set_option(
-                conn.ld,
+                self.ld.as_ptr(),
                 ffi::LDAP_OPT_PROTOCOL_VERSION,
                 (&raw const v3).cast(),
             )
@@ -181,10 +257,10 @@ impl LdapConnection {
                 tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
                 tv_usec: timeout.subsec_micros().into(),
             };
-            // SAFETY: conn.ld is non-null; tv is a valid stack-allocated timeval whose address is valid for the duration of this call.
+            // SAFETY: self.ld is non-null; tv is a valid stack-allocated timeval whose address is valid for the duration of this call.
             let rc = unsafe {
                 ffi::ldap_set_option(
-                    conn.ld,
+                    self.ld.as_ptr(),
                     ffi::LDAP_OPT_NETWORK_TIMEOUT,
                     (&raw const tv).cast(),
                 )
@@ -194,9 +270,13 @@ impl LdapConnection {
                     "ldap_set_option(NETWORK_TIMEOUT) failed; LDAP connects may block indefinitely"
                 );
             }
-            // SAFETY: conn.ld is non-null; tv is a valid stack-allocated timeval (same object as above) whose address is valid for the duration of this call.
+            // SAFETY: self.ld is non-null; tv is a valid stack-allocated timeval (same object as above) whose address is valid for the duration of this call.
             let rc = unsafe {
-                ffi::ldap_set_option(conn.ld, ffi::LDAP_OPT_TIMEOUT, (&raw const tv).cast())
+                ffi::ldap_set_option(
+                    self.ld.as_ptr(),
+                    ffi::LDAP_OPT_TIMEOUT,
+                    (&raw const tv).cast(),
+                )
             };
             if rc == ffi::LDAP_OPT_ERROR {
                 tracing::warn!(
@@ -204,16 +284,19 @@ impl LdapConnection {
                 );
             }
         }
+        Ok(())
+    }
 
+    fn configure_tls(&self, tls: Tls<'_>, starttls: bool) -> Result<(), LdapError> {
         if let Tls::CaFile(ca_path) = tls {
             let shown = ca_path.display();
             std::fs::metadata(ca_path)
                 .map_err(|e| LdapError::Tls(format!("cannot read TLS CA cert '{shown}': {e}")))?;
             let path_c = CString::new(ca_path.as_os_str().as_bytes())?;
-            // SAFETY: conn.ld is non-null; path_c is a valid NUL-terminated C string produced by CString::new and lives for the duration of this call.
+            // SAFETY: self.ld is non-null; path_c is a valid NUL-terminated C string produced by CString::new and lives for the duration of this call.
             let rc = unsafe {
                 ffi::ldap_set_option(
-                    conn.ld,
+                    self.ld.as_ptr(),
                     ffi::LDAP_OPT_X_TLS_CACERTFILE,
                     path_c.as_ptr().cast(),
                 )
@@ -225,10 +308,10 @@ impl LdapConnection {
             }
             // Rebuild the TLS context so the new CA takes effect.
             let zero: c_int = 0;
-            // SAFETY: conn.ld is non-null; zero is a valid stack-allocated c_int whose address is valid for the duration of this call.
+            // SAFETY: self.ld is non-null; zero is a valid stack-allocated c_int whose address is valid for the duration of this call.
             let rc = unsafe {
                 ffi::ldap_set_option(
-                    conn.ld,
+                    self.ld.as_ptr(),
                     ffi::LDAP_OPT_X_TLS_NEWCTX,
                     (&raw const zero).cast(),
                 )
@@ -241,8 +324,10 @@ impl LdapConnection {
         }
 
         if starttls {
-            // SAFETY: conn.ld is non-null; null server/client controls are valid per OpenLDAP documentation.
-            let rc = unsafe { ffi::ldap_start_tls_s(conn.ld, ptr::null_mut(), ptr::null_mut()) };
+            // SAFETY: self.ld is non-null; null server/client controls are valid per OpenLDAP documentation.
+            let rc = unsafe {
+                ffi::ldap_start_tls_s(self.ld.as_ptr(), ptr::null_mut(), ptr::null_mut())
+            };
             if rc != ffi::LDAP_SUCCESS {
                 return Err(LdapError::Tls(format!(
                     "STARTTLS failed: {}",
@@ -250,13 +335,21 @@ impl LdapConnection {
                 )));
             }
         }
+        Ok(())
+    }
 
-        Ok(conn)
+    fn into_bound(self) -> LdapConnection<Bound> {
+        let ld = self.ld;
+        std::mem::forget(self);
+        LdapConnection {
+            ld,
+            _state: PhantomData,
+        }
     }
 
     // ── Bind ──────────────────────────────────────────────────────────────────
 
-    /// Authenticate the session.
+    /// Authenticate the session and transition it into [`LdapConnection<Bound>`].
     ///
     /// # Authentication methods
     ///
@@ -269,17 +362,18 @@ impl LdapConnection {
     ///
     /// Every failure is reported as [`LdapError::Protocol`], either from
     /// the server-side bind result or from SASL mechanism negotiation.
-    pub fn bind(&mut self, auth: &Auth) -> Result<(), LdapError> {
+    pub fn bind(mut self, auth: &Auth) -> Result<LdapConnection<Bound>, LdapError> {
         match auth {
             Auth::Simple { bind_dn, password } => {
                 tracing::trace!(bind_dn, "LDAP simple bind");
-                self.bind_simple(bind_dn, password.as_ref())
+                self.bind_simple(bind_dn, password.as_ref())?;
             }
             Auth::Gssapi => {
                 debug!("LDAP GSSAPI bind");
-                self.bind_gssapi()
+                self.bind_gssapi()?;
             }
         }
+        Ok(self.into_bound())
     }
 
     fn bind_simple(&mut self, bind_dn: &str, password: &[u8]) -> Result<(), LdapError> {
@@ -289,7 +383,7 @@ impl LdapConnection {
         // SAFETY: self.ld is non-null; dn_c and pw_bv are valid for this call; null mechanism pointer selects simple bind per the OpenLDAP API contract.
         let rc = unsafe {
             ffi::ldap_sasl_bind(
-                self.ld,
+                self.ld.as_ptr(),
                 dn_c.as_ptr(),
                 ptr::null(), // mechanism = NULL → simple bind
                 &raw mut pw_bv,
@@ -303,7 +397,8 @@ impl LdapConnection {
         self.parse(&msg, "simple bind").map(drop)
     }
 
-    /// Authenticate using GSSAPI with an S4U2Self impersonated credential.
+    /// Authenticate using GSSAPI with an S4U2Self impersonated credential and
+    /// transition into [`LdapConnection<Bound>`].
     ///
     /// The credential is passed through the SASL interact callback's `defaults`
     /// parameter.  Cyrus SASL's GSSAPI plugin requests the AUTHZID via
@@ -326,11 +421,12 @@ impl LdapConnection {
     /// `MAX_SASL_ROUNDS`, `ldap_result` fails mid-exchange, or the server
     /// rejects the bind.
     pub fn bind_with_s4u_cred(
-        &mut self,
+        mut self,
         cred: &kuipa_gssapi::GssClientCred,
-    ) -> Result<(), LdapError> {
+    ) -> Result<LdapConnection<Bound>, LdapError> {
         debug!("binding with S4U credential via SASL callback injection");
-        self.bind_gssapi_impl(c"GSSAPI", cred.as_ptr())
+        self.bind_gssapi_impl(c"GSSAPI", cred.as_ptr())?;
+        Ok(self.into_bound())
     }
 
     fn bind_gssapi(&mut self) -> Result<(), LdapError> {
@@ -363,7 +459,7 @@ impl LdapConnection {
             // this call.
             let rc = unsafe {
                 ffi::ldap_sasl_interactive_bind(
-                    self.ld,
+                    self.ld.as_ptr(),
                     c"".as_ptr(),
                     mech.as_ptr(),
                     ptr::null_mut(),
@@ -391,7 +487,9 @@ impl LdapConnection {
             msg: format!("GSSAPI SASL bind exceeded {MAX_SASL_ROUNDS} rounds; aborting"),
         })
     }
+}
 
+impl<S> LdapConnection<S> {
     /// Block until the complete response to `msgid` arrives.
     ///
     /// `ldap_result` returns the message *type* (> 0) on success, 0 on timeout
@@ -404,7 +502,7 @@ impl LdapConnection {
         // this connection; a null timeout blocks until the complete result arrives.
         let rc = unsafe {
             ffi::ldap_result(
-                self.ld,
+                self.ld.as_ptr(),
                 msgid,
                 ffi::LDAP_MSG_ALL,
                 ptr::null_mut(),
@@ -432,7 +530,7 @@ impl LdapConnection {
         // SAFETY: self.ld is non-null; msg.0 is a valid message from ldap_result.
         let parse_rc = unsafe {
             ffi::ldap_parse_result(
-                self.ld,
+                self.ld.as_ptr(),
                 msg.0,
                 &raw mut errcode,
                 ptr::null_mut(),
@@ -483,7 +581,9 @@ impl LdapConnection {
         }
         Ok(controls)
     }
+}
 
+impl LdapConnection<Bound> {
     // ── Extended operations ───────────────────────────────────────────────────
 
     /// Perform an extended operation (RFC 4511 §4.12) and return its response
@@ -510,7 +610,7 @@ impl LdapConnection {
         // into `value`) outlive the call, which copies them into the request.
         let rc = unsafe {
             ffi::ldap_extended_operation(
-                self.ld,
+                self.ld.as_ptr(),
                 oid_c.as_ptr(),
                 req_ptr,
                 ptr::null_mut(),
@@ -526,7 +626,13 @@ impl LdapConnection {
         // SAFETY: msg.0 is a valid result message; freeit=0 keeps it for
         // the parse below.
         let rc = unsafe {
-            ffi::ldap_parse_extended_result(self.ld, msg.0, &raw mut retoid, &raw mut retdata, 0)
+            ffi::ldap_parse_extended_result(
+                self.ld.as_ptr(),
+                msg.0,
+                &raw mut retoid,
+                &raw mut retdata,
+                0,
+            )
         };
         // SAFETY: retoid/retdata are either null or allocated by libldap;
         // they are copied and then freed exactly once.
@@ -608,7 +714,7 @@ impl LdapConnection {
         // SAFETY: self.ld is non-null; base_c and filter_c are valid NUL-terminated C strings; attrs_arg is either null (all attrs) or a null-terminated *mut *mut c_char array that remains valid for the duration of this call.
         let rc = unsafe {
             ffi::ldap_search_ext(
-                self.ld,
+                self.ld.as_ptr(),
                 base_c.as_ptr(),
                 scope.as_int(),
                 filter_c.as_ptr(),
@@ -627,7 +733,7 @@ impl LdapConnection {
         self.parse(&msg, "search")?;
         // SAFETY: self.ld is non-null; msg.0 is a valid result chain that
         // outlives the call; collect_entries does not free it.
-        Ok(unsafe { collect_entries(self.ld, msg.0) })
+        Ok(unsafe { collect_entries(self.ld.as_ptr(), msg.0) })
     }
 
     /// [`search`](Self::search), but an absent `base` ([`NO_SUCH_OBJECT`])
@@ -666,7 +772,7 @@ impl LdapConnection {
         // storage `mods` owns until after the call returns.
         let rc = unsafe {
             ffi::ldap_modify_ext_s(
-                self.ld,
+                self.ld.as_ptr(),
                 dn_c.as_ptr(),
                 mods.ptrs.as_mut_ptr(),
                 ptr::null_mut(),
@@ -676,25 +782,24 @@ impl LdapConnection {
         check(rc, "ldap_modify_ext_s")
     }
 
-    /// Add a new LDAP entry with the given attributes (binary-safe values);
-    /// each `attrs` item's `op` is ignored, build them with [`Mod::add`].
+    /// Add a new LDAP entry with the given attributes (binary-safe values).
     ///
     /// # Errors
     ///
     /// Returns [`LdapError::Protocol`] if the server rejects the add;
     /// [`LdapError::NulByte`] if `dn` or any attribute name has an interior
     /// NUL.
-    pub fn add_s(&mut self, dn: &str, attrs: &[Mod<'_>]) -> Result<(), LdapError> {
+    pub fn add_s(&mut self, dn: &str, attrs: &[Attr<'_>]) -> Result<(), LdapError> {
         let dn_c = CString::new(dn)?;
         let mut mods = Mods::new(
             attrs
                 .iter()
-                .map(|m| (ffi::LDAP_MOD_ADD, m.attr, &m.values[..])),
+                .map(|a| (ffi::LDAP_MOD_ADD, a.attr, &a.values[..])),
         )?;
         // SAFETY: as in `modify_s`.
         let rc = unsafe {
             ffi::ldap_add_ext_s(
-                self.ld,
+                self.ld.as_ptr(),
                 dn_c.as_ptr(),
                 mods.ptrs.as_mut_ptr(),
                 ptr::null_mut(),
@@ -716,11 +821,38 @@ impl LdapConnection {
         // SAFETY: self.ld is non-null; dn_c is a valid NUL-terminated string
         // that outlives the call.
         let rc = unsafe {
-            ffi::ldap_delete_ext_s(self.ld, dn_c.as_ptr(), ptr::null_mut(), ptr::null_mut())
+            ffi::ldap_delete_ext_s(
+                self.ld.as_ptr(),
+                dn_c.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
         };
         check(rc, "ldap_delete_ext_s")
     }
-} // impl LdapConnection
+} // impl LdapConnection<Bound>
+
+/// One attribute and its values for [`LdapConnection::add_s`].
+#[derive(Debug, Clone)]
+pub struct Attr<'a> {
+    /// Attribute name.
+    pub attr: &'a str,
+    /// Attribute values.
+    pub values: Vec<&'a [u8]>,
+}
+
+impl<'a> Attr<'a> {
+    /// Build an attribute for [`LdapConnection::add_s`].
+    pub fn new<T: AsRef<[u8]> + ?Sized + 'a>(
+        attr: &'a str,
+        values: impl IntoIterator<Item = &'a T>,
+    ) -> Self {
+        Self {
+            attr,
+            values: values.into_iter().map(AsRef::as_ref).collect(),
+        }
+    }
+}
 
 // ── ModOp ─────────────────────────────────────────────────────────────────────
 
@@ -1090,7 +1222,8 @@ mod tests {
             Tls::Off,
             Some(Duration::from_secs(5)),
         )
-        .expect("initialize");
+        .expect("initialize")
+        .into_bound();
         let err = conn
             .search("dc=test", Scope::Base, "(objectClass=*)", &[])
             .expect_err("search to closed port should fail");
@@ -1128,7 +1261,8 @@ mod tests {
             Tls::Off,
             Some(Duration::from_secs(5)),
         )
-        .expect("initialize");
+        .expect("initialize")
+        .into_bound();
         let err = conn
             .delete_s("uid=a\0,dc=test")
             .expect_err("NUL byte must be rejected");
