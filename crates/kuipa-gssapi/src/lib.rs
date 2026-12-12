@@ -1357,12 +1357,40 @@ fn acquire_initiator_from_ccache(ccache_name: &CStr) -> Result<ffi::GssCredIdT, 
 /// Holds the evolving context handle and the imported target name so that
 /// `gss_init_sec_context` can be called repeatedly with the server's response
 /// tokens.  Use [`GssClientContext::new`] to create one and
-/// [`GssClientContext::step`] to advance the exchange one HTTP round-trip at a time.
-///
-/// Drop releases the context handle via `gss_delete_sec_context` and the target
-/// name via `gss_release_name`.
+/// Typestate marker: a [`GssClientContext`] before its first token.
 #[derive(Debug)]
-pub struct GssClientContext {
+pub struct Initial;
+
+/// Typestate marker: a [`GssClientContext`] awaiting a peer token to continue.
+#[derive(Debug)]
+pub struct InProgress;
+
+/// Typestate marker: an established [`GssClientContext`].
+#[derive(Debug)]
+pub struct Established;
+
+/// Outcome of advancing a [`GssClientContext`].
+#[derive(Debug)]
+pub enum ClientStep {
+    /// Mechanism needs another round-trip; feed the peer's reply into
+    /// [`GssClientContext::step`].
+    Continue {
+        /// Token to send to the peer.
+        out_token: Vec<u8>,
+        /// Context advanced to [`InProgress`].
+        ctx: GssClientContext<InProgress>,
+    },
+    /// Context is established.
+    Complete {
+        /// Final token to send to the peer, possibly empty.
+        out_token: Vec<u8>,
+        /// Context advanced to [`Established`].
+        ctx: GssClientContext<Established>,
+    },
+}
+
+#[derive(Debug)]
+struct RawClientContext {
     raw: ffi::GssCtxIdT,
     target_name: GssName,
     /// The mechanism to request; `None` is the library default (Kerberos V5
@@ -1372,9 +1400,9 @@ pub struct GssClientContext {
 
 // SAFETY: moving a partially-initialised context to another thread is safe —
 // only one thread ever calls step() at a time (no Sync impl).
-unsafe impl Send for GssClientContext {}
+unsafe impl Send for RawClientContext {}
 
-impl Drop for GssClientContext {
+impl Drop for RawClientContext {
     fn drop(&mut self) {
         let mut minor: ffi::OmUint32 = 0;
         if !self.raw.is_null() {
@@ -1391,10 +1419,22 @@ impl Drop for GssClientContext {
     }
 }
 
-impl GssClientContext {
+/// GSSAPI client-side security context parameterized by lifecycle state
+/// ([`Initial`] → [`InProgress`] → [`Established`]).
+///
+/// Consuming `self` on every step guarantees a failed or completed context
+/// cannot be stepped again, and PRF derivation is only available once
+/// [`Established`].
+#[derive(Debug)]
+pub struct GssClientContext<S = Initial> {
+    inner: RawClientContext,
+    _state: std::marker::PhantomData<S>,
+}
+
+impl GssClientContext<Initial> {
     /// Import `target_service` (e.g. `"HTTP@hostname"`) and prepare a new context.
     ///
-    /// Call [`step`](Self::step) to begin the GSSAPI exchange.
+    /// Call [`start`](Self::start) to begin the GSSAPI exchange.
     ///
     /// # Errors
     ///
@@ -1407,10 +1447,13 @@ impl GssClientContext {
     fn with_name_type(target_service: &str, svc_oid: &ffi::GssOidDesc) -> Result<Self, GssError> {
         let svc_cstr = cstring(target_service, "target service name")?;
         let target_name = GssName::import(&svc_cstr, svc_oid)?;
-        Ok(GssClientContext {
-            raw: ffi::GSS_C_NO_CONTEXT,
-            target_name,
-            mech: None,
+        Ok(Self {
+            inner: RawClientContext {
+                raw: ffi::GSS_C_NO_CONTEXT,
+                target_name,
+                mech: None,
+            },
+            _state: std::marker::PhantomData,
         })
     }
 
@@ -1423,14 +1466,14 @@ impl GssClientContext {
     /// As for [`new`](Self::new).
     pub fn new_spnego(target_service: &str) -> Result<Self, GssError> {
         let mut ctx = Self::new(target_service)?;
-        ctx.mech = Some(ffi::gss_mech_spnego);
+        ctx.inner.mech = Some(ffi::gss_mech_spnego);
         Ok(ctx)
     }
 
     /// Like [`new`](Self::new), but always with the Kerberos V5 mechanism
     /// itself: without mutual authentication the initiator's
     /// context is then established by its first token, so both sides can
-    /// call [`pseudo_random`](Self::pseudo_random) after one message.
+    /// call [`pseudo_random`](GssClientContext::pseudo_random) after one message.
     /// `target` is a host-based name (`service@host`) or, if it contains a
     /// `/`, a Kerberos principal name with its realm (`service/host@REALM`),
     /// which needs no realm lookup.
@@ -1445,46 +1488,59 @@ impl GssClientContext {
             ffi::gss_c_nt_hostbased_service()
         };
         let mut ctx = Self::with_name_type(target, &name_type)?;
-        ctx.mech = Some(ffi::gss_mech_krb5);
+        ctx.inner.mech = Some(ffi::gss_mech_krb5);
         Ok(ctx)
     }
 
+    /// Produce the first client token and advance the context.
+    ///
+    /// # Errors
+    ///
+    /// [`GssError::Gss`] if `gss_init_sec_context` failed.
+    pub fn start(
+        self,
+        cred: &GssClientCred,
+        channel_binding: Option<&[u8]>,
+    ) -> Result<ClientStep, GssError> {
+        self.inner.advance(cred, None, channel_binding)
+    }
+}
+
+impl GssClientContext<InProgress> {
+    /// Feed the server's reply token into an in-progress exchange.
+    ///
+    /// # Errors
+    ///
+    /// [`GssError::Gss`] if `gss_init_sec_context` failed.
+    pub fn step(
+        self,
+        cred: &GssClientCred,
+        input_token: &[u8],
+        channel_binding: Option<&[u8]>,
+    ) -> Result<ClientStep, GssError> {
+        self.inner.advance(cred, Some(input_token), channel_binding)
+    }
+}
+
+impl GssClientContext<Established> {
     /// `len` bytes from the established context's key and `input` (RFC
     /// 4401, `GSS_C_PRF_KEY_FULL`); the acceptor derives the same bytes.
     ///
     /// # Errors
     ///
-    /// [`GssError::Gss`] if the context is not established or the
-    /// mechanism cannot derive them.
+    /// [`GssError::Gss`] if the mechanism cannot derive them.
     pub(crate) fn pseudo_random(&self, input: &[u8], len: usize) -> Result<Vec<u8>, GssError> {
-        pseudo_random(self.raw, input, len)
+        pseudo_random(self.inner.raw, input, len)
     }
+}
 
-    /// Advance the exchange by one step.
-    ///
-    /// `input_token` is `None` on the first call.  On subsequent calls pass the
-    /// base64-decoded token from the server's `WWW-Authenticate: Negotiate` header.
-    ///
-    /// Returns `(output_token, complete)`.  Encode `output_token` as
-    /// `Authorization: Negotiate <base64(output_token)>` and send it to the server.
-    /// When `complete` is `false` and the server responds with a new
-    /// `WWW-Authenticate: Negotiate` token, feed it back into the next `step` call.
-    /// When the server returns HTTP 200 the exchange is done regardless of `complete`.
-    ///
-    /// Both `GSS_S_COMPLETE` and `GSS_S_CONTINUE_NEEDED` are treated as success —
-    /// SPNEGO returns `CONTINUE_NEEDED` on the first call even when the Kerberos
-    /// AP-REQ is fully formed and ready to send.
-    ///
-    /// # Errors
-    ///
-    /// - [`GssError::Gss`] — `gss_init_sec_context` returned a status
-    ///   other than `GSS_S_COMPLETE` or `GSS_S_CONTINUE_NEEDED`.
-    pub fn step(
-        &mut self,
+impl RawClientContext {
+    fn advance(
+        mut self,
         cred: &GssClientCred,
         input_token: Option<&[u8]>,
         channel_binding: Option<&[u8]>,
-    ) -> Result<(Vec<u8>, bool), GssError> {
+    ) -> Result<ClientStep, GssError> {
         let mut minor: ffi::OmUint32 = 0;
 
         let input_storage;
@@ -1560,11 +1616,23 @@ impl GssClientContext {
             Vec::new()
         };
 
-        if major != ffi::GSS_S_COMPLETE && major != ffi::GSS_S_CONTINUE_NEEDED {
-            return Err(GssError::gss("gss_init_sec_context", major, error_minor));
+        match major {
+            ffi::GSS_S_COMPLETE => Ok(ClientStep::Complete {
+                out_token,
+                ctx: GssClientContext {
+                    inner: self,
+                    _state: std::marker::PhantomData,
+                },
+            }),
+            ffi::GSS_S_CONTINUE_NEEDED => Ok(ClientStep::Continue {
+                out_token,
+                ctx: GssClientContext {
+                    inner: self,
+                    _state: std::marker::PhantomData,
+                },
+            }),
+            _ => Err(GssError::gss("gss_init_sec_context", major, error_minor)),
         }
-
-        Ok((out_token, major == ffi::GSS_S_COMPLETE))
     }
 }
 
@@ -1594,30 +1662,30 @@ pub enum AcceptStep {
     },
 }
 
-/// In-progress GSSAPI server-side security context for multi-round-trip exchange.
-///
-/// Holds the `gss_ctx_id_t` across `gss_accept_sec_context` calls.  Create one
-/// with [`GssServerContext::new`] and call [`GssServerContext::step`] with each
-/// client token until it returns [`AcceptStep::Complete`]; discard it after
-/// completion or an error.
-///
-/// Drop releases the context handle via `gss_delete_sec_context`.
+/// Outcome of advancing a [`GssServerContext`] by one token.
 #[derive(Debug)]
-pub struct GssServerContext {
+pub enum ServerStep {
+    /// Mechanism needs another round-trip; feed the peer's next token into `ctx`.
+    Continue {
+        /// Token to send to the peer, possibly empty.
+        out_token: Vec<u8>,
+        /// In-progress server context.
+        ctx: GssServerContext,
+    },
+    /// Exchange is complete and the context is established.
+    Complete(EstablishedServerContext),
+}
+
+#[derive(Debug)]
+struct RawServerContext {
     raw: ffi::GssCtxIdT,
 }
 
-// SAFETY: moving a partially-initialized server context to another thread is
-// safe — only one thread ever calls step() at a time (no Sync impl).
-unsafe impl Send for GssServerContext {}
+// SAFETY: moving a server context to another thread is safe — only one thread
+// ever accesses it at a time (no Sync impl).
+unsafe impl Send for RawServerContext {}
 
-impl Default for GssServerContext {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for GssServerContext {
+impl Drop for RawServerContext {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let mut minor: ffi::OmUint32 = 0;
@@ -1634,24 +1702,56 @@ impl Drop for GssServerContext {
     }
 }
 
+/// An established server-side GSSAPI security context.
+#[derive(Debug)]
+pub struct EstablishedServerContext {
+    inner: RawServerContext,
+    /// Optional mutual-authentication token to send to the peer.
+    pub out_token: Vec<u8>,
+    /// Authenticated client principal (e.g. `"user@REALM"`).
+    pub principal: String,
+    /// Delegated client credential, if any.
+    pub delegated: Option<GssClientCred>,
+}
+
+impl EstablishedServerContext {
+    /// `len` bytes of RFC 4401 output derived from the established context.
+    pub(crate) fn pseudo_random(&self, input: &[u8], len: usize) -> Result<Vec<u8>, GssError> {
+        pseudo_random(self.inner.raw, input, len)
+    }
+}
+
+/// In-progress GSSAPI server-side security context for multi-round-trip exchange.
+///
+/// Consuming `self` in [`step`](Self::step) guarantees a failed or completed
+/// context cannot be stepped again.
+#[derive(Debug)]
+pub struct GssServerContext {
+    inner: RawServerContext,
+}
+
+impl Default for GssServerContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GssServerContext {
     /// A context awaiting the client's first token.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            raw: ffi::GSS_C_NO_CONTEXT,
+            inner: RawServerContext {
+                raw: ffi::GSS_C_NO_CONTEXT,
+            },
         }
     }
 
-    /// Advance the server-side exchange by one step.
+    /// Advance the server-side exchange by one step, consuming `self`.
     ///
-    /// `input_token` is the SPNEGO/Kerberos token from the client's
-    /// `Authorization: Negotiate` header (base64-decoded).
-    /// `channel_binding` should be the `tls-server-end-point` bytes (RFC 5929 §4)
-    /// or `None`.
-    ///
-    /// On [`AcceptStep::Continue`] keep `self` and pass it the client's next
-    /// token.
+    /// On [`ServerStep::Continue`] feed the peer's next token into the returned
+    /// `ctx`.  On [`ServerStep::Complete`] the context is established.  On
+    /// error `self` is dropped and its underlying handle released.
     ///
     /// # Errors
     ///
@@ -1659,27 +1759,11 @@ impl GssServerContext {
     /// - [`GssError::Gss`] — the principal name could not be converted.
     /// - [`GssError::InvalidUtf8`] — the principal name is not valid UTF-8.
     pub fn step(
-        &mut self,
+        mut self,
         cred: &GssServerCred,
         input_token: &[u8],
         channel_binding: Option<&[u8]>,
-    ) -> Result<AcceptStep, GssError> {
-        Ok(self
-            .step_prf(cred, input_token, channel_binding, None, &mut None)?
-            .0)
-    }
-
-    /// [`step`](Self::step), and on completion also `prf.1` bytes of
-    /// [`pseudo_random`] output for input `prf.0`, taken before the context
-    /// is released.
-    fn step_prf(
-        &mut self,
-        cred: &GssServerCred,
-        input_token: &[u8],
-        channel_binding: Option<&[u8]>,
-        prf: Option<(&[u8], usize)>,
-        delegated: &mut Option<GssClientCred>,
-    ) -> Result<(AcceptStep, Option<Vec<u8>>), GssError> {
+    ) -> Result<ServerStep, GssError> {
         let mut minor: ffi::OmUint32 = 0;
 
         let input_buf = ffi::GssBufferDesc::borrowing(input_token);
@@ -1694,14 +1778,14 @@ impl GssServerContext {
             .as_ref()
             .map_or(ptr::null(), |b| &raw const *b);
 
-        // SAFETY: self.raw is GSS_C_NO_CONTEXT (initial call) or a valid partial
+        // SAFETY: self.inner.raw is GSS_C_NO_CONTEXT (initial call) or a valid partial
         // context from a prior gss_accept_sec_context; cred.raw is a live acceptor
         // credential; chan_bindings_ptr is null or points to stack-allocated
         // bindings_storage which remains live until after this call returns.
         let major = unsafe {
             ffi::gss_accept_sec_context(
                 &raw mut minor,
-                &raw mut self.raw,
+                &raw mut self.inner.raw,
                 cred.raw,
                 &raw const input_buf,
                 chan_bindings_ptr,
@@ -1714,13 +1798,9 @@ impl GssServerContext {
             )
         };
 
-        // The delegated credential (a forwarded TGT, or the service ticket kept
-        // for S4U2Proxy) goes to the caller that asked for it; others drop it.
-        if !delegated_cred.is_null() {
-            *delegated = Some(GssClientCred {
-                raw: delegated_cred,
-            });
-        }
+        let delegated = (!delegated_cred.is_null()).then_some(GssClientCred {
+            raw: delegated_cred,
+        });
 
         // Copy and release the output token.
         // SAFETY: minor is a live u32; output_buf was populated by
@@ -1732,26 +1812,17 @@ impl GssServerContext {
         match major {
             ffi::GSS_S_COMPLETE => {
                 if ret_flags & ffi::GSS_C_REPLAY_FLAG == 0 {
-                    // Expected when the client is a browser over TLS — TLS provides
-                    // replay protection so Kerberos replay detection is typically not
-                    // negotiated.  Not actionable; logged at debug to avoid noise.
                     tracing::debug!("GSSAPI context established without replay detection flag");
                 }
                 // SAFETY: minor points to a live u32; src_name is a valid
                 // GssNameT set by gss_accept_sec_context, consumed here.
                 let principal = unsafe { Self::accepted_principal(&raw mut minor, src_name) }?;
-
-                let derived = prf
-                    .map(|(input, len)| pseudo_random(self.raw, input, len))
-                    .transpose()?;
-                // Drop deletes self.raw.
-                Ok((
-                    AcceptStep::Complete {
-                        out_token,
-                        principal,
-                    },
-                    derived,
-                ))
+                Ok(ServerStep::Complete(EstablishedServerContext {
+                    inner: self.inner,
+                    out_token,
+                    principal,
+                    delegated,
+                }))
             }
 
             ffi::GSS_S_CONTINUE_NEEDED => {
@@ -1759,7 +1830,10 @@ impl GssServerContext {
                     // SAFETY: src_name is valid (may be set even on CONTINUE_NEEDED).
                     unsafe { ffi::gss_release_name(&raw mut minor, &raw mut src_name) };
                 }
-                Ok((AcceptStep::Continue { out_token }, None))
+                Ok(ServerStep::Continue {
+                    out_token,
+                    ctx: self,
+                })
             }
 
             _ => {
@@ -1767,7 +1841,6 @@ impl GssServerContext {
                     // SAFETY: src_name is valid.
                     unsafe { ffi::gss_release_name(&raw mut minor, &raw mut src_name) };
                 }
-                // Drop deletes self.raw.
                 Err(GssError::gss("gss_accept_sec_context", major, error_minor))
             }
         }
@@ -1925,12 +1998,9 @@ pub fn init_token(
     target_service: &str,
     channel_binding: Option<&[u8]>,
 ) -> Result<InitStep, GssError> {
-    let mut ctx = GssClientContext::new(target_service)?;
-    let (token, complete) = ctx.step(cred, None, channel_binding)?;
-    if complete {
-        Ok(InitStep::Complete(token))
-    } else {
-        Ok(InitStep::Continue { token })
+    match GssClientContext::new(target_service)?.start(cred, channel_binding)? {
+        ClientStep::Complete { out_token, .. } => Ok(InitStep::Complete(out_token)),
+        ClientStep::Continue { out_token, .. } => Ok(InitStep::Continue { token: out_token }),
     }
 }
 
@@ -1998,13 +2068,13 @@ pub fn init_bound(
     prf_input: &[u8],
     len: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), GssError> {
-    let mut ctx = GssClientContext::new_krb5(target_service)?;
-    let (token, complete) = ctx.step(cred, None, Some(channel_binding))?;
-    if !complete {
-        return Err(GssError::NotComplete);
+    match GssClientContext::new_krb5(target_service)?.start(cred, Some(channel_binding))? {
+        ClientStep::Complete { out_token, ctx } => {
+            let derived = ctx.pseudo_random(prf_input, len)?;
+            Ok((out_token, derived))
+        }
+        ClientStep::Continue { .. } => Err(GssError::NotComplete),
     }
-    let derived = ctx.pseudo_random(prf_input, len)?;
-    Ok((token, derived))
 }
 
 /// Accept a one-message token from [`init_bound`] (or any token that
@@ -2041,22 +2111,12 @@ pub fn accept_bound_delegated(
     prf_input: &[u8],
     len: usize,
 ) -> Result<(String, Vec<u8>, Option<GssClientCred>), GssError> {
-    let mut delegated = None;
-    let (step, derived) = GssServerContext {
-        raw: ffi::GSS_C_NO_CONTEXT,
-    }
-    .step_prf(
-        cred,
-        input_token,
-        Some(channel_binding),
-        Some((prf_input, len)),
-        &mut delegated,
-    )?;
-    match (step, derived) {
-        (AcceptStep::Complete { principal, .. }, Some(derived)) => {
-            Ok((principal, derived, delegated))
+    match GssServerContext::new().step(cred, input_token, Some(channel_binding))? {
+        ServerStep::Complete(ctx) => {
+            let derived = ctx.pseudo_random(prf_input, len)?;
+            Ok((ctx.principal, derived, ctx.delegated))
         }
-        _ => Err(GssError::NotComplete),
+        ServerStep::Continue { .. } => Err(GssError::NotComplete),
     }
 }
 
@@ -2085,10 +2145,13 @@ pub fn accept_token(
     input_token: &[u8],
     channel_binding: Option<&[u8]>,
 ) -> Result<AcceptStep, GssError> {
-    GssServerContext {
-        raw: ffi::GSS_C_NO_CONTEXT,
+    match GssServerContext::new().step(cred, input_token, channel_binding)? {
+        ServerStep::Complete(ctx) => Ok(AcceptStep::Complete {
+            out_token: ctx.out_token,
+            principal: ctx.principal,
+        }),
+        ServerStep::Continue { out_token, .. } => Ok(AcceptStep::Continue { out_token }),
     }
-    .step(cred, input_token, channel_binding)
 }
 
 #[cfg(test)]
