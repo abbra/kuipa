@@ -3445,12 +3445,14 @@ impl EnrollServer {
         let domain_level = directory.domain_level()?;
         trust::check_domain_level(domain_level)?;
         directory.check_trust_direction(&partner.domain, request.direction())?;
+        // Build the response first: it needs nothing from the invitation,
+        // so a failure here must not use the invitation up.
+        let (response, secret) =
+            request.respond(ss.as_ref(), &t, domain_level, &self.as_partner())?;
         directory.consume_trust_invitation(&trust::secret_hash(
             body.secret.as_ref(),
             request.direction(),
         )?)?;
-        let (response, secret) =
-            request.respond(ss.as_ref(), &t, domain_level, &self.as_partner())?;
         directory.record_trust(&partner, secret.as_ref(), request.direction())?;
         Ok(response)
     }
