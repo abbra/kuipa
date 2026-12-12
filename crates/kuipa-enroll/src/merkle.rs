@@ -7,7 +7,7 @@
 //! `H` follows the strength of the key that signs the tree
 //! ([`TreeHash::for_signer`], `docs/DESIGN.md` §4.1.1): SHA-256 under
 //! ML-DSA-44/65, SHA-384 under ML-DSA-87 — so a CNSA 2.0 system policy,
-//! which allows only ML-DSA-87, gives SHA-384 trees.  A [`struct@Hash`]'s length
+//! which allows only ML-DSA-87, gives SHA-384 trees.  A [`enum@Hash`]'s length
 //! names its algorithm, so trees verify without being told which one;
 //! a tree, path or proof that mixes the two is refused.
 
@@ -80,9 +80,11 @@ impl TreeHash {
 /// A tree hash: 32 bytes (SHA-256) or 48 (SHA-384).  It derefs to its
 /// bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Hash {
-    len: usize,
-    bytes: [u8; SHA384_LEN],
+pub enum Hash {
+    /// A 32-byte SHA-256 hash.
+    Sha256([u8; SHA256_LEN]),
+    /// A 48-byte SHA-384 hash.
+    Sha384([u8; SHA384_LEN]),
 }
 
 impl Hash {
@@ -92,38 +94,46 @@ impl Hash {
     ///
     /// [`Error::Malformed`] for a length that is neither algorithm's.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-        TreeHash::of_len(bytes.len()).ok_or(Error::Malformed("tree hash"))?;
-        let mut out = [0u8; SHA384_LEN];
-        out[..bytes.len()].copy_from_slice(bytes);
-        Ok(Self {
-            len: bytes.len(),
-            bytes: out,
-        })
+        match bytes.len() {
+            SHA256_LEN => {
+                let mut out = [0u8; SHA256_LEN];
+                out.copy_from_slice(bytes);
+                Ok(Self::Sha256(out))
+            }
+            SHA384_LEN => {
+                let mut out = [0u8; SHA384_LEN];
+                out.copy_from_slice(bytes);
+                Ok(Self::Sha384(out))
+            }
+            _ => Err(Error::Malformed("tree hash")),
+        }
     }
 
     /// The all-zero hash of `alg`'s length: a placeholder, never a node.
     #[must_use]
     pub const fn zero(alg: TreeHash) -> Self {
-        Self {
-            len: alg.output_len(),
-            bytes: [0; SHA384_LEN],
+        match alg {
+            TreeHash::Sha256 => Self::Sha256([0; SHA256_LEN]),
+            TreeHash::Sha384 => Self::Sha384([0; SHA384_LEN]),
         }
     }
 
     /// Its algorithm.
     #[must_use]
     pub const fn alg(&self) -> TreeHash {
-        if self.len == SHA384_LEN {
-            TreeHash::Sha384
-        } else {
-            TreeHash::Sha256
+        match self {
+            Self::Sha256(_) => TreeHash::Sha256,
+            Self::Sha384(_) => TreeHash::Sha384,
         }
     }
 
     /// Its bytes.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+    pub const fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha256(b) => b,
+            Self::Sha384(b) => b,
+        }
     }
 }
 
