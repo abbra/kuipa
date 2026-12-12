@@ -267,13 +267,7 @@ pub(crate) fn verified(
     for (old, new) in advertisement.succeeded() {
         tracing::debug!(server = %server, "pinned anchor {old} was rotated: succeeded by {new}");
     }
-    let mut quorum = false;
-    // §4.4: with two or more anchors known, ask each remaining one for
-    // its own proof of the claim. Proofs reaching the same final anchor
-    // (a rotated one and its successor) count once. A realm whose
-    // anchors exchanged answers two; a claim vouched by a single key,
-    // stolen or not, answers one.
-    if pins.len() >= MIN_PROVING_ANCHORS {
+    let proof = if pins.len() >= MIN_PROVING_ANCHORS {
         let mut proven = vec![*advertisement.anchor()];
         for a in &pins {
             if proven.len() >= MIN_PROVING_ANCHORS {
@@ -330,28 +324,50 @@ pub(crate) fn verified(
                 pins.len(),
             ).into());
         }
-        quorum = true;
-    }
+        VerifiedProof::Quorum(&advertisement)
+    } else {
+        VerifiedProof::Single(&advertisement)
+    };
     // §4.8: the anchor log must continue what this host knows.
-    let advanced = watermark_after(&advertisement, &endpoint, realm, anchors, known, quorum)?;
+    let advanced = watermark_after(proof, &endpoint, realm, anchors, known)?;
     Ok((endpoint, advertisement, advanced))
+}
+
+/// Whether a [`VerifiedRealm`] was verified by a single anchor or a quorum of
+/// distinct anchors (§4.4), preventing callers from establishing a first-sight
+/// epoch watermark without a quorum proof.
+#[derive(Clone, Copy)]
+enum VerifiedProof<'a> {
+    Single(&'a VerifiedRealm),
+    Quorum(&'a VerifiedRealm),
+}
+
+impl<'a> VerifiedProof<'a> {
+    const fn realm(self) -> &'a VerifiedRealm {
+        match self {
+            Self::Single(r) | Self::Quorum(r) => r,
+        }
+    }
 }
 
 /// §4.8: a host that has seen this realm's anchors before must see the
 /// anchor log continue what it knows: one anchor is enough to notice a
 /// server left behind on a stolen or frozen anchor key.
 fn watermark_after(
-    advertisement: &VerifiedRealm,
+    proof: VerifiedProof<'_>,
     endpoint: &Endpoint,
     realm: &str,
     anchors: &[Thumbprint],
     known: Option<Epoch>,
-    quorum: bool,
 ) -> Result<Option<Epoch>, Error> {
+    let advertisement = proof.realm();
     let Some((seq, hash)) = known else {
         // The first sighting through a proved quorum (§4.4) is a safe
         // watermark: from here on a frozen server fails below.
-        return Ok(if quorum { advertisement.epoch() } else { None });
+        return Ok(match proof {
+            VerifiedProof::Quorum(adv) => adv.epoch(),
+            VerifiedProof::Single(_) => None,
+        });
     };
     match advertisement.epoch() {
         None => {
@@ -852,28 +868,66 @@ pub struct Host<'a> {
     pub auth: &'a Auth,
 }
 
-/// A ticket for a join or rekey and the name to address the server by, or
-/// none where the authenticator is not Kerberos.  The credential is `None`
-/// where the caller's own ticket cache serves.
-fn join_ticket(
-    auth: &Auth,
-    ambient: Option<&GssClientCred>,
+enum CredRef<'a> {
+    Borrowed(&'a GssClientCred),
+    Owned(GssClientCred),
+}
+
+impl CredRef<'_> {
+    fn as_ref(&self) -> &GssClientCred {
+        match self {
+            Self::Borrowed(c) => c,
+            Self::Owned(c) => c,
+        }
+    }
+}
+
+enum PreparedAuth<'a> {
+    LdapOtp(&'a kuipa_enroll::enrollment::Secret),
+    Voucher {
+        voucher: &'a kuipa_enroll::enrollment::Secret,
+        ephemeral: Option<&'a kuipa_enroll::enrollment::Secret>,
+    },
+    Kerberos {
+        cred: CredRef<'a>,
+        target: String,
+    },
+}
+
+impl PreparedAuth<'_> {
+    const fn auth_type(&self) -> AuthType {
+        match self {
+            Self::LdapOtp(_) => AuthType::Otp,
+            Self::Voucher { .. } => AuthType::Voucher,
+            Self::Kerberos { .. } => AuthType::Kerberos,
+        }
+    }
+}
+
+/// Resolve the caller's [`Auth`] into a typed [`PreparedAuth`] with any
+/// Kerberos ticket already obtained for `adv`.
+fn prepare_auth<'a>(
+    auth: &'a Auth,
+    ambient: Option<&'a GssClientCred>,
     adv: &VerifiedRealm,
     deployment: &Deployment,
     fqdn: &str,
     realm: &str,
-) -> Result<Option<(Option<GssClientCred>, String)>, Error> {
+) -> Result<PreparedAuth<'a>, Error> {
     Ok(match auth {
-        Auth::Ccache => ambient.map(|_| (None, format!("ipa-ku@{}", adv.server()))),
-        Auth::Otp(otp) => Some((
-            Some(armoured_ticket(
+        Auth::Ccache => PreparedAuth::Kerberos {
+            cred: CredRef::Borrowed(ambient.ok_or("no credential")?),
+            target: format!("ipa-ku@{}", adv.server()),
+        },
+        Auth::Otp(otp) => PreparedAuth::Kerberos {
+            cred: CredRef::Owned(armoured_ticket(
                 adv,
                 deployment,
                 &Principal::host(fqdn, realm).to_string(),
                 otp.as_bytes(),
             )?),
-            service_principal(adv),
-        )),
+            target: service_principal(adv),
+        },
         Auth::Password {
             principal,
             password,
@@ -883,17 +937,21 @@ fn join_ticket(
             } else {
                 format!("{principal}@{realm}")
             };
-            Some((
-                Some(armoured_ticket(
+            PreparedAuth::Kerberos {
+                cred: CredRef::Owned(armoured_ticket(
                     adv,
                     deployment,
                     &principal,
                     password.as_bytes(),
                 )?),
-                service_principal(adv),
-            ))
+                target: service_principal(adv),
+            }
         }
-        Auth::LdapOtp(_) | Auth::Voucher { .. } => None,
+        Auth::LdapOtp(otp) => PreparedAuth::LdapOtp(otp),
+        Auth::Voucher { voucher, ephemeral } => PreparedAuth::Voucher {
+            voucher,
+            ephemeral: ephemeral.as_ref(),
+        },
     })
 }
 
@@ -953,32 +1011,25 @@ pub fn enroll_online(
         None,
         op,
         |adv| {
-            let kerberos = join_ticket(auth, ambient.as_ref(), adv, deployment, fqdn, realm)?;
-            let auth_type = match auth {
-                Auth::LdapOtp(_) => AuthType::Otp,
-                Auth::Voucher { .. } => AuthType::Voucher,
-                Auth::Otp(_) | Auth::Password { .. } | Auth::Ccache => AuthType::Kerberos,
-            };
-            let mut p = Prepared::new(adv, op, fqdn, auth_type, &Enctype::DEFAULT)?;
-            if let Auth::Voucher {
-                ephemeral: Some(key),
-                ..
-            } = auth
-            {
-                p = p.with_ephemeral(tang_pqc::ExchangeKeyPair::from_jwk(key.as_bytes())?)?;
-            }
-            let authenticator = match (auth, kerberos) {
-                (Auth::LdapOtp(otp), _) => native_ossl::util::SecretBuf::from_slice(otp.as_bytes()),
-                (Auth::Voucher { voucher, .. }, _) => {
+            let prepared_auth = prepare_auth(auth, ambient.as_ref(), adv, deployment, fqdn, realm)?;
+            let mut p = Prepared::new(adv, op, fqdn, prepared_auth.auth_type(), &Enctype::DEFAULT)?;
+            let authenticator = match prepared_auth {
+                PreparedAuth::LdapOtp(otp) => {
+                    native_ossl::util::SecretBuf::from_slice(otp.as_bytes())
+                }
+                PreparedAuth::Voucher { voucher, ephemeral } => {
+                    if let Some(key) = ephemeral {
+                        p =
+                            p.with_ephemeral(tang_pqc::ExchangeKeyPair::from_jwk(key.as_bytes())?)?;
+                    }
                     native_ossl::util::SecretBuf::from_slice(voucher.as_bytes())
                 }
-                (_, Some((own, target))) => {
-                    let cred = own.as_ref().or(ambient.as_ref()).ok_or("no credential")?;
-                    let (token, binding) = gss_token(cred, &target, &p.channel_binding()?)?;
+                PreparedAuth::Kerberos { cred, target } => {
+                    let (token, binding) =
+                        gss_token(cred.as_ref(), &target, &p.channel_binding()?)?;
                     p = p.with_kerberos(binding);
                     native_ossl::util::SecretBuf::new(token)
                 }
-                (_, None) => unreachable!("every Kerberos authenticator has a ticket"),
             };
             Ok(p.seal(authenticator.as_ref(), &[], &[])?)
         },
