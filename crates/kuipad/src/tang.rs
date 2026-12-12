@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
 use tang_pqc::{
-    AdvertisementBuilder, DEFAULT_ADVERTISEMENT_VALIDITY, ExchangeKey, ExchangeKeyPair,
+    AdvertisementBuilder, DEFAULT_ADVERTISEMENT_VALIDITY, ExchangeKey, ExchangeKeyPair, Lifetime,
     RecoveryRequest, RecoveryResponse, Server, SignedAdvertisement, SigningKey, Thumbprint,
 };
 
@@ -231,11 +231,16 @@ impl Tang {
             return Ok(Some(adv.clone()));
         }
         let signers: Vec<&SigningKey> = self.signing.iter().chain([retired]).collect();
-        let mut builder = AdvertisementBuilder::new(&signers);
+        let (&first, rest) = signers
+            .split_first()
+            .ok_or(tang_pqc::Error::NoExchangeKey)?;
+        let mut builder = AdvertisementBuilder::with_signers(first, rest);
         for k in &self.exchange {
             builder = builder.exchange_key(k);
         }
-        let adv = builder.validity(now, now + validity).sign()?;
+        let adv = builder
+            .validity(Lifetime::new(now, now + validity)?)
+            .sign()?;
         self.countersigned
             .write()
             .unwrap_or_else(PoisonError::into_inner)
