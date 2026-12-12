@@ -25,6 +25,13 @@ kuipad establish-trust --invitation-file invite.txt --server ipa1.b.test
 `--invitation-file -` reads the invitation from standard input, so it need
 not touch a file or the command line.
 
+An invitation is one-way by default: B's users can authenticate to A, not
+the reverse. For a two-way trust both administrators ask for it explicitly,
+B with `kuipad trust-invitation --two-way` and A with
+`kuipad establish-trust --two-way`; A refuses an invitation whose
+direction does not match its option, and a realm that already has a trust
+with a partner must delete it before changing its direction.
+
 Hand the invitation over through a channel you trust, as you would an
 enrollment string. `establish-trust` verifies B's advertisement against the
 invitation's anchor, proves to B that it is a server of A, and both sides
@@ -145,7 +152,9 @@ realm's servers in `NO_PROXY` when only other realms are behind it.
   makes them.
 * In FreeIPA the commands are `ipa trust-invite` and
   `ipa trust-add DOMAIN --kuipa-invitation --server=SERVER`, which call
-  these two daemon commands; the realm that issued the invitation then runs
-  `ipa trust-add DOMAIN --type ipa` once for the ID range of the other
-  realm's users. A kuipa trust is always two-way, and `ipa trust-del`
+  these two daemon commands. Both one-way and two-way trusts need the ID
+  range of the other realm's users. `ipa trust-add --kuipa-invitation`
+  creates it on the realm that answers, once the issuer has advertised its
+  SID and ranges; the realm that issued the invitation then runs
+  `ipa trust-add DOMAIN --type ipa` once for its own. `ipa trust-del`
   removes the partner as well as the trusted domain object.
