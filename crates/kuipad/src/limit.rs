@@ -216,6 +216,25 @@ impl Limiter {
         }
     }
 
+    /// Open a fail-closed host rate-limit gate for `host`.
+    ///
+    /// Succeeds only if `host` currently has allowance.  The returned
+    /// [`HostGate`] charges `host`'s bucket on [`Drop`] unless explicitly
+    /// disarmed via [`HostGate::disarm`] (on success or `503 Unavailable`).
+    ///
+    /// # Errors
+    ///
+    /// [`Limited::Host`] when it is empty.
+    pub fn gate_host(&self, host: impl Into<String>) -> Result<HostGate<'_>, Limited> {
+        let host = host.into();
+        self.host_open(&host)?;
+        Ok(HostGate {
+            limiter: self,
+            host,
+            armed: true,
+        })
+    }
+
     /// Whether `host` still has allowance, without using any: the gate for
     /// requests whose host bucket is charged only by [`charge_host`](Self::charge_host).
     ///
@@ -253,6 +272,32 @@ impl Limiter {
     #[cfg(test)]
     fn sizes(&self) -> (usize, usize) {
         (self.hosts.len(), self.sources.len())
+    }
+}
+
+/// Fail-closed RAII guard for a per-host OTP rate-limit bucket.
+///
+/// Charges the host bucket on [`Drop`] unless explicitly disarmed via
+/// [`disarm`](Self::disarm) (e.g. on success or `503 Unavailable`).
+#[must_use]
+pub struct HostGate<'a> {
+    limiter: &'a Limiter,
+    host: String,
+    armed: bool,
+}
+
+impl HostGate<'_> {
+    /// Disarm the guard so dropping it will not charge the host bucket.
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HostGate<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.limiter.charge_host(&self.host);
+        }
     }
 }
 
