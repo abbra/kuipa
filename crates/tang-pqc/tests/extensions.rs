@@ -3,8 +3,8 @@
 
 use tang_pqc::primitives::Domain;
 use tang_pqc::{
-    AdvertisementBuilder, Binding, BindingContext, Error, ExchangeKeyPair, KemAlg, Policy,
-    SignatureAlg, SignedAdvertisement, SigningKey,
+    AdvertisementBuilder, Binding, BindingContext, Error, ExchangeKeyPair, KemAlg, Lifetime,
+    Policy, SignatureAlg, SignedAdvertisement, SigningKey,
 };
 
 const ESCROW: Domain = Domain::new("test-escrow/v1");
@@ -26,11 +26,11 @@ fn setup() -> Setup {
 use tang_pqc::now;
 
 fn signed(s: &Setup) -> SignedAdvertisement {
-    AdvertisementBuilder::new(&[&s.signing])
+    AdvertisementBuilder::new(&s.signing)
         .exchange_key(s.plain.public())
         .exchange_key_with(s.escrow.public(), "role", "escrow")
         .member("realm", "EXAMPLE.TEST".into())
-        .validity(now() - 10, now() + 3600)
+        .validity(Lifetime::new(now() - 10, now() + 3600).unwrap())
         .sign()
         .unwrap()
 }
@@ -103,7 +103,7 @@ fn context_binds_domain_and_info() {
         opened.ciphertext_hash().unwrap(),
         binding.ciphertext_hash().unwrap()
     );
-    let response = opened.respond().unwrap();
+    let response = opened.respond_uncommitted().unwrap();
     assert_eq!(pending.finish(&response).unwrap().as_ref(), key.as_ref());
 
     // Another principal (info) or the Tang domain does not.
@@ -171,19 +171,28 @@ fn commitments_bind_application_data() {
     let opened = request.open(&s.escrow, ESCROW).unwrap();
 
     // The server can check the claim, and only the claim committed to.
-    opened.verify_commitment(b"seal A", &tag).unwrap();
     assert!(matches!(
-        opened.verify_commitment(b"seal B", &tag),
+        request
+            .open(&s.escrow, ESCROW)
+            .unwrap()
+            .verify_commitment(b"seal B", &tag),
         Err(Error::CommitmentMismatch)
     ));
     let mut forged = tag;
     forged[0] ^= 1;
     assert!(matches!(
-        opened.verify_commitment(b"seal A", &forged),
+        request
+            .open(&s.escrow, ESCROW)
+            .unwrap()
+            .verify_commitment(b"seal A", &forged),
         Err(Error::CommitmentMismatch)
     ));
+    let verified = opened.verify_commitment(b"seal A", &tag).unwrap();
     assert_eq!(
-        pending.finish(&opened.respond().unwrap()).unwrap().as_ref(),
+        pending
+            .finish(&verified.respond().unwrap())
+            .unwrap()
+            .as_ref(),
         key.as_ref()
     );
 
@@ -193,7 +202,13 @@ fn commitments_bind_application_data() {
         .unwrap();
     assert_ne!(other_tag, tag);
     let (request, _) = other.recovery_request(s.escrow.public()).unwrap();
+    assert!(
+        request
+            .open(&s.escrow, ESCROW)
+            .unwrap()
+            .verify_commitment(b"seal A", &tag)
+            .is_err()
+    );
     let opened = request.open(&s.escrow, ESCROW).unwrap();
-    assert!(opened.verify_commitment(b"seal A", &tag).is_err());
-    opened.verify_commitment(b"seal A", &other_tag).unwrap();
+    let _ = opened.verify_commitment(b"seal A", &other_tag).unwrap();
 }

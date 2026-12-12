@@ -73,9 +73,10 @@ impl Writer {
         self.bytes(s.as_bytes())
     }
 
-    /// The encoded message.
-    pub fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.0)
+    /// Consume the writer and return the encoded message.
+    #[must_use]
+    pub fn finish(self) -> Vec<u8> {
+        self.0
     }
 }
 
@@ -221,13 +222,13 @@ mod tests {
 
     #[test]
     fn round_trip_and_rejects_garbage() {
-        let enc = Writer::new(*b"TEST")
-            .u8(7)
+        let mut w = Writer::new(*b"TEST");
+        w.u8(7)
             .fixed(&[1, 2])
             .bytes(b"abc")
             .u64(0x0102_0304_0506_0708)
-            .str("é")
-            .finish();
+            .str("é");
+        let enc = w.finish();
         let mut r = Reader::new(&enc, *b"TEST", "test").unwrap();
         assert_eq!(r.u8().unwrap(), 7);
         assert_eq!(r.fixed::<2>().unwrap(), [1, 2]);
@@ -237,18 +238,20 @@ mod tests {
         r.finish().unwrap();
 
         assert!(Reader::new(&enc, *b"NOPE", "test").is_err());
-        let truncated = Writer::new(*b"TEST").bytes(b"abc").finish();
+        let mut w = Writer::new(*b"TEST");
+        w.bytes(b"abc");
+        let truncated = w.finish();
         let mut r = Reader::new(&truncated[..truncated.len() - 1], *b"TEST", "test").unwrap();
         assert!(r.bytes().is_err());
     }
 
     #[test]
     fn lists_round_trip() {
-        let enc = Writer::new(*b"TEST")
-            .list(&[1u64, 2, 3], |w, v| {
-                w.u64(*v);
-            })
-            .finish();
+        let mut w = Writer::new(*b"TEST");
+        w.list(&[1u64, 2, 3], |w, v| {
+            w.u64(*v);
+        });
+        let enc = w.finish();
         let mut r = Reader::new(&enc, *b"TEST", "test").unwrap();
         assert_eq!(r.list(Reader::u64).unwrap(), [1, 2, 3]);
         r.finish().unwrap();
@@ -263,7 +266,9 @@ mod tests {
 
     #[test]
     fn versions_are_checked() {
-        let v2 = Writer::with_version(*b"TEST", 2).u8(1).finish();
+        let mut w = Writer::with_version(*b"TEST", 2);
+        w.u8(1);
+        let v2 = w.finish();
         assert_eq!(v2[4], 2);
         assert!(Reader::new(&v2, *b"TEST", "test").is_err());
         let mut r = Reader::with_version(&v2, *b"TEST", 2, "test").unwrap();

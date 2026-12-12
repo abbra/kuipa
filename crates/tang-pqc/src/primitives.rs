@@ -97,6 +97,21 @@ impl Domain {
         self.hkdf(hash, ikm, purpose, info, key.as_mut_slice())?;
         Ok(key)
     }
+
+    /// A single-use 32-byte AES-256-GCM key from [`hkdf`](Self::hkdf).
+    ///
+    /// # Errors
+    ///
+    /// An OpenSSL error.
+    pub fn derive_one_shot_key(
+        self,
+        hash: &CStr,
+        ikm: &[&[u8]],
+        purpose: &str,
+        info: &[&[u8]],
+    ) -> Result<OneShotKey> {
+        Ok(OneShotKey(self.derive_key(hash, ikm, purpose, info)?))
+    }
 }
 
 /// AES-256-GCM tag length.
@@ -251,24 +266,42 @@ pub fn open_with(
     Ok(out)
 }
 
-/// AES-256-GCM encryption under a **single-use** 32-byte key; returns
-/// `ct ‖ tag`.  The nonce is fixed, so never encrypt twice under one key.
+/// A single-use 32-byte AES-256-GCM key.
 ///
-/// # Errors
-///
-/// [`Error::Malformed`] for a key that is not 32 bytes, or an OpenSSL error.
-pub fn seal(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    seal_with(key, &NONCE, None, plaintext)
-}
+/// Both [`seal`](Self::seal) and [`open`](Self::open) consume `self` by value,
+/// preventing accidental fixed-nonce reuse at compile time.
+#[must_use]
+pub struct OneShotKey(SecretBuf);
 
-/// Inverse of [`seal`].
-///
-/// # Errors
-///
-/// [`Error::RecoveryFailed`] if the ciphertext is truncated or does not
-/// authenticate.
-pub fn open(key: &[u8], sealed: &[u8]) -> Result<SecretBuf> {
-    open_with(key, &NONCE, None, sealed)
+impl OneShotKey {
+    /// Wrap a 32-byte key for single-use AES-256-GCM.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if `key` is not 32 bytes.
+    pub fn try_new(key: SecretBuf) -> Result<Self> {
+        check_key(key.as_ref())?;
+        Ok(Self(key))
+    }
+
+    /// AES-256-GCM encryption under this single-use key; returns `ct ‖ tag`.
+    ///
+    /// # Errors
+    ///
+    /// An OpenSSL error.
+    pub fn seal(self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        seal_with(self.0.as_ref(), &NONCE, None, plaintext)
+    }
+
+    /// Inverse of [`seal`](Self::seal).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RecoveryFailed`] if the ciphertext is truncated or does not
+    /// authenticate.
+    pub fn open(self, sealed: &[u8]) -> Result<SecretBuf> {
+        open_with(self.0.as_ref(), &NONCE, None, sealed)
+    }
 }
 
 /// The nonce of chunk `counter` of a stream: a 4-byte per-stream prefix and
@@ -289,41 +322,129 @@ fn chunk_aad(header: &[u8], last: bool) -> Vec<u8> {
     aad
 }
 
-/// AES-256-GCM of one chunk of a stream under a 32-byte key used for that
-/// stream only; returns `ct ‖ tag`.  A nonce is never reused while each
-/// `counter` is used once per key.
-///
-/// # Errors
-///
-/// [`Error::Malformed`] for a key that is not 32 bytes, or an OpenSSL error.
-pub fn seal_chunk(
-    key: &[u8],
-    prefix: &[u8; 4],
-    counter: u64,
-    header: &[u8],
-    last: bool,
-    plaintext: &[u8],
-) -> Result<Vec<u8>> {
-    let aad = chunk_aad(header, last);
-    seal_with(key, &chunk_nonce(*prefix, counter), Some(&aad), plaintext)
+/// Streaming AES-256-GCM sealer that enforces a monotonic chunk counter and
+/// consumes `self` on the final chunk.
+#[must_use]
+pub struct ChunkSealer {
+    key: SecretBuf,
+    prefix: [u8; 4],
+    header: Vec<u8>,
+    next_counter: u64,
 }
 
-/// Inverse of [`seal_chunk`].
-///
-/// # Errors
-///
-/// [`Error::RecoveryFailed`] if the chunk is truncated, is out of place, has
-/// the wrong last flag or header, or does not authenticate.
-pub fn open_chunk(
-    key: &[u8],
-    prefix: &[u8; 4],
-    counter: u64,
-    header: &[u8],
-    last: bool,
-    sealed: &[u8],
-) -> Result<SecretBuf> {
-    let aad = chunk_aad(header, last);
-    open_with(key, &chunk_nonce(*prefix, counter), Some(&aad), sealed)
+impl ChunkSealer {
+    /// Start a chunked stream under a 32-byte key used for this stream only.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if `key` is not 32 bytes.
+    pub fn new(key: SecretBuf, prefix: [u8; 4], header: Vec<u8>) -> Result<Self> {
+        check_key(key.as_ref())?;
+        Ok(Self {
+            key,
+            prefix,
+            header,
+            next_counter: 0,
+        })
+    }
+
+    /// Seal a non-final chunk and advance the counter.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] on counter overflow, or an OpenSSL error.
+    pub fn seal_next(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let counter = self.next_counter;
+        self.next_counter = counter
+            .checked_add(1)
+            .ok_or(Error::Malformed("chunk counter overflow"))?;
+        let aad = chunk_aad(&self.header, false);
+        seal_with(
+            self.key.as_ref(),
+            &chunk_nonce(self.prefix, counter),
+            Some(&aad),
+            plaintext,
+        )
+    }
+
+    /// Seal the final chunk, consuming the sealer so no further chunks can be
+    /// encrypted under this stream key.
+    ///
+    /// # Errors
+    ///
+    /// An OpenSSL error.
+    pub fn seal_final(self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let aad = chunk_aad(&self.header, true);
+        seal_with(
+            self.key.as_ref(),
+            &chunk_nonce(self.prefix, self.next_counter),
+            Some(&aad),
+            plaintext,
+        )
+    }
+}
+
+/// Inverse of [`ChunkSealer`]: opens chunks in order and consumes `self` on
+/// the final chunk.
+#[must_use]
+pub struct ChunkOpener {
+    key: SecretBuf,
+    prefix: [u8; 4],
+    header: Vec<u8>,
+    next_counter: u64,
+}
+
+impl ChunkOpener {
+    /// Start opening a chunked stream under its 32-byte stream key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if `key` is not 32 bytes.
+    pub fn new(key: SecretBuf, prefix: [u8; 4], header: Vec<u8>) -> Result<Self> {
+        check_key(key.as_ref())?;
+        Ok(Self {
+            key,
+            prefix,
+            header,
+            next_counter: 0,
+        })
+    }
+
+    /// Open a non-final chunk and advance the counter.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] on counter overflow, or [`Error::RecoveryFailed`]
+    /// if the chunk is truncated, out of place, or fails authentication.
+    pub fn open_next(&mut self, sealed: &[u8]) -> Result<SecretBuf> {
+        let counter = self.next_counter;
+        self.next_counter = counter
+            .checked_add(1)
+            .ok_or(Error::Malformed("chunk counter overflow"))?;
+        let aad = chunk_aad(&self.header, false);
+        open_with(
+            self.key.as_ref(),
+            &chunk_nonce(self.prefix, counter),
+            Some(&aad),
+            sealed,
+        )
+    }
+
+    /// Open the final chunk, consuming the opener.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RecoveryFailed`] if the chunk is truncated, out of place, has
+    /// the wrong last flag or header, or fails authentication.
+    pub fn open_final(self, sealed: &[u8]) -> Result<SecretBuf> {
+        let aad = chunk_aad(&self.header, true);
+        open_with(
+            self.key.as_ref(),
+            &chunk_nonce(self.prefix, self.next_counter),
+            Some(&aad),
+            sealed,
+        )
+    }
 }
 
 /// ML-KEM encapsulation; returns `(ciphertext, shared secret)`.
@@ -351,20 +472,34 @@ mod tests {
     #[test]
     fn seal_open_round_trip() {
         let key = [9u8; 32];
-        let sealed = seal(&key, b"thirty-two bytes of shared secret").unwrap();
+        let sealed = OneShotKey::try_new(SecretBuf::from_slice(&key))
+            .unwrap()
+            .seal(b"thirty-two bytes of shared secret")
+            .unwrap();
         assert_eq!(
-            open(&key, &sealed).unwrap().as_ref(),
+            OneShotKey::try_new(SecretBuf::from_slice(&key))
+                .unwrap()
+                .open(&sealed)
+                .unwrap()
+                .as_ref(),
             b"thirty-two bytes of shared secret"
         );
 
         let mut bad = sealed.clone();
         bad[0] ^= 1;
-        assert!(matches!(open(&key, &bad), Err(Error::RecoveryFailed)));
         assert!(matches!(
-            open(&[8u8; 32], &sealed),
+            OneShotKey::try_new(SecretBuf::from_slice(&key))
+                .unwrap()
+                .open(&bad),
             Err(Error::RecoveryFailed)
         ));
-        assert!(seal(&[0u8; 16], b"x").is_err());
+        assert!(matches!(
+            OneShotKey::try_new(SecretBuf::from_slice(&[8u8; 32]))
+                .unwrap()
+                .open(&sealed),
+            Err(Error::RecoveryFailed)
+        ));
+        assert!(OneShotKey::try_new(SecretBuf::from_slice(&[0u8; 16])).is_err());
     }
 
     #[test]
@@ -373,37 +508,51 @@ mod tests {
         // "hdr" ‖ 01, from Python's `cryptography`.
         let key: Vec<u8> = (0..32).collect();
         let expect = "771d49a91446e43e1d087f64bca14cd9fd07b5267e797316dcdb";
-        let sealed = seal_chunk(&key, &[1, 2, 3, 4], 7, b"hdr", true, b"chunk data").unwrap();
+        let mut stream =
+            ChunkSealer::new(SecretBuf::from_slice(&key), [1, 2, 3, 4], b"hdr".to_vec()).unwrap();
+        for _ in 0..7 {
+            let _ = stream.seal_next(b"skip").unwrap();
+        }
+        let sealed = stream.seal_final(b"chunk data").unwrap();
         let hex = sealed.iter().fold(String::new(), |mut s, b| {
             use std::fmt::Write;
             write!(s, "{b:02x}").unwrap();
             s
         });
         assert_eq!(hex, expect);
-        assert_eq!(
-            open_chunk(&key, &[1, 2, 3, 4], 7, b"hdr", true, &sealed)
-                .unwrap()
-                .as_ref(),
-            b"chunk data"
-        );
+        let mut opener =
+            ChunkOpener::new(SecretBuf::from_slice(&key), [1, 2, 3, 4], b"hdr".to_vec()).unwrap();
+        opener.next_counter = 7;
+        assert_eq!(opener.open_final(&sealed).unwrap().as_ref(), b"chunk data");
     }
 
     #[test]
     fn a_chunk_opens_only_in_its_place() {
         let key = [5u8; 32];
-        let sealed = seal_chunk(&key, &[0; 4], 1, b"h", false, b"x").unwrap();
+        let mut stream =
+            ChunkSealer::new(SecretBuf::from_slice(&key), [0; 4], b"h".to_vec()).unwrap();
+        let _ = stream.seal_next(b"zero").unwrap();
+        let sealed = stream.seal_next(b"x").unwrap();
         for (prefix, counter, header, last) in [
             ([1, 0, 0, 0], 1, &b"h"[..], false),
             ([0; 4], 2, b"h", false),
             ([0; 4], 1, b"g", false),
             ([0; 4], 1, b"h", true),
         ] {
-            assert!(matches!(
-                open_chunk(&key, &prefix, counter, header, last, &sealed),
-                Err(Error::RecoveryFailed)
-            ));
+            let mut opener =
+                ChunkOpener::new(SecretBuf::from_slice(&key), prefix, header.to_vec()).unwrap();
+            opener.next_counter = counter;
+            let res = if last {
+                opener.open_final(&sealed)
+            } else {
+                opener.open_next(&sealed)
+            };
+            assert!(matches!(res, Err(Error::RecoveryFailed)));
         }
-        assert!(open_chunk(&key, &[0; 4], 1, b"h", false, &sealed[..5]).is_err());
+        let mut opener =
+            ChunkOpener::new(SecretBuf::from_slice(&key), [0; 4], b"h".to_vec()).unwrap();
+        opener.next_counter = 1;
+        assert!(opener.open_next(&sealed[..5]).is_err());
     }
 
     #[test]

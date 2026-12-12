@@ -62,11 +62,38 @@ struct ProtectedHeader {
     exp: Option<u64>,
 }
 
-/// Validity period of a signed advertisement, in Unix seconds.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Lifetime {
+/// Validated validity period of a signed advertisement, in Unix seconds
+/// (`exp > iat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lifetime {
     pub(crate) iat: u64,
     pub(crate) exp: u64,
+}
+
+impl Lifetime {
+    /// Construct a validity period, rejecting `exp <= iat`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if `exp <= iat`.
+    pub fn new(iat: u64, exp: u64) -> Result<Self> {
+        if exp <= iat {
+            return Err(Error::Malformed("advertisement validity"));
+        }
+        Ok(Self { iat, exp })
+    }
+
+    /// Issued-at timestamp, in Unix seconds.
+    #[must_use]
+    pub const fn iat(self) -> u64 {
+        self.iat
+    }
+
+    /// Expiry timestamp, in Unix seconds.
+    #[must_use]
+    pub const fn exp(self) -> u64 {
+        self.exp
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,12 +202,13 @@ impl SignedAdvertisement {
         exchange: &[&ExchangeKey],
         lifetime: Option<Lifetime>,
     ) -> Result<Self> {
-        let mut builder = AdvertisementBuilder::new(signing);
+        let (&first, rest) = signing.split_first().ok_or(Error::NoExchangeKey)?;
+        let mut builder = AdvertisementBuilder::with_signers(first, rest);
         for key in exchange {
             builder = builder.exchange_key(key);
         }
         if let Some(l) = lifetime {
-            builder = builder.validity(l.iat, l.exp);
+            builder = builder.validity(l);
         }
         builder.sign()
     }
@@ -441,21 +469,38 @@ impl SignedAdvertisement {
 /// that carries one.
 #[must_use]
 pub struct AdvertisementBuilder<'a> {
-    signing: &'a [&'a SigningKey],
+    signing: Vec<&'a SigningKey>,
     keys: Vec<Jwk>,
     members: Map<String, Value>,
     lifetime: Option<Lifetime>,
 }
 
 impl<'a> AdvertisementBuilder<'a> {
-    /// Sign with every key in `signing`.
-    pub fn new(signing: &'a [&'a SigningKey]) -> Self {
+    /// Start an advertisement signed by `first` (guaranteeing at least one
+    /// signing key).  Add additional signers with [`and_signer`](Self::and_signer).
+    pub fn new(first: &'a SigningKey) -> Self {
         Self {
-            signing,
-            keys: signing.iter().map(|k| k.public().to_jwk()).collect(),
+            signing: vec![first],
+            keys: vec![first.public().to_jwk()],
             members: Map::new(),
             lifetime: None,
         }
+    }
+
+    /// Start an advertisement signed by `first` and every key in `rest`.
+    pub fn with_signers(first: &'a SigningKey, rest: &[&'a SigningKey]) -> Self {
+        let mut builder = Self::new(first);
+        for key in rest {
+            builder = builder.and_signer(key);
+        }
+        builder
+    }
+
+    /// Add another signing key to sign and advertise.
+    pub fn and_signer(mut self, key: &'a SigningKey) -> Self {
+        self.signing.push(key);
+        self.keys.push(key.public().to_jwk());
+        self
     }
 
     /// Advertise an exchange key for plain Tang bindings.
@@ -482,9 +527,9 @@ impl<'a> AdvertisementBuilder<'a> {
         self
     }
 
-    /// Issued-at and expiry, in Unix seconds.
-    pub fn validity(mut self, iat: u64, exp: u64) -> Self {
-        self.lifetime = Some(Lifetime { iat, exp });
+    /// Validated issued-at and expiry period.
+    pub fn validity(mut self, lifetime: Lifetime) -> Self {
+        self.lifetime = Some(lifetime);
         self
     }
 
@@ -492,16 +537,13 @@ impl<'a> AdvertisementBuilder<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::NoExchangeKey`] without signing keys, or a signing error.
+    /// A signing error.
     pub fn sign(self) -> Result<SignedAdvertisement> {
-        if self.signing.is_empty() {
-            return Err(Error::NoExchangeKey);
-        }
         let set = JwkSet {
             keys: self.keys,
             extra: self.members,
         };
-        SignedAdvertisement::sign_key_set(self.signing, &set, self.lifetime)
+        SignedAdvertisement::sign_key_set(&self.signing, &set, self.lifetime)
     }
 }
 
