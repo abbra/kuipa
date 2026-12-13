@@ -13,8 +13,13 @@ cfg="$workdir/inner/ssh_config"
 [[ -r $cfg ]] || { echo "no $cfg: has freeipa-env up run?" >&2; exit 1; }
 
 want="$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$rpms"/*.rpm | sort)"
+upgraded=0
 
 for host in $(awk '$1 == "Host" { print $2 }' "$cfg"); do
+    if ! ssh -F "$cfg" "$host" 'rpm -q kuipa kuipa-server >/dev/null 2>&1'; then
+        echo "== $host: skipping (no kuipa installed)"
+        continue
+    fi
     echo "== $host: before"
     ssh -F "$cfg" "$host" 'rpm -q kuipa kuipa-server'
     ssh -F "$cfg" "$host" 'rm -rf /root/kuipa-rpms && mkdir /root/kuipa-rpms'
@@ -24,4 +29,7 @@ for host in $(awk '$1 == "Host" { print $2 }' "$cfg"); do
     echo "== $host: after"
     echo "$have"
     [[ $have == "$want" ]] || { echo "$host: not at the built kuipa" >&2; exit 1; }
+    upgraded=$((upgraded + 1))
 done
+
+(( upgraded > 0 )) || { echo "no hosts with kuipa found in $cfg" >&2; exit 1; }
