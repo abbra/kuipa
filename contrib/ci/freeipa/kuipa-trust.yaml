@@ -1,0 +1,33 @@
+# FreeIPA master, client and Samba AD DC (ad.test) on qemu VMs (Fedora 45),
+# IPA from the abbra/pqc COPR with the kuipa that COPR carries.
+# `freeipa-env up` provisions the IPA hosts and the Samba AD DC;
+# .github/workflows/freeipa.yml then upgrades kuipa on the IPA VMs to the
+# build of the commit (upgrade-kuipa.sh) before `freeipa-env run`.
+#
+# Tests trusted-realm enrollment and certificate approval by a trusted-realm
+# approver over a two-way AD trust (test_kuipa_trust.py).
+name: kuipa-trust
+domain: ipa.test
+ad_domain: ad.test
+provider: nested
+inner: external
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+  - {role: ad, name: dc1, os: samba}
+resources:
+  master: {memory: 3300m, memory-swap: 6600m}
+  client: {memory: 1536m, memory-swap: 3000m}
+  ad: {memory: 1536m, memory-swap: 2048m}
+run:
+  mode: integration
+  tests:
+    - test_integration/test_kuipa_trust.py
+vm:
+  backend: qemu
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  disk: 40G
+  selinux: enforcing
+  copr: [abbra/pqc]
+  guest_packages: [ipa-distro, ipacta]
