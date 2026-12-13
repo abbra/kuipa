@@ -1,0 +1,37 @@
+# Two FreeIPA deployments in four qemu VMs (Fedora 45), for IPA-to-IPA trust
+# tests (test_integration/test_kuipa_ipa_trust.py): a master and a client in
+# ipa.test, and a master and a client in b.test (the framework's TRUSTED_IPA
+# domain).  IPA and ipacta come from the abbra/pqc COPR; `freeipa-env up`
+# provisions all four VMs with the COPR kuipa, and
+# .github/workflows/freeipa-ipa-trust.yml upgrades kuipa on every VM to the
+# build of the commit (upgrade-kuipa.sh) before `freeipa-env run`.
+name: kuipa-ipa-trust
+provider: nested
+inner: external
+domain: ipa.test
+trusted_domain: b.test
+dns_forwarder: 8.8.8.8
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+  - {role: trusted_master, name: master2}
+  - {role: trusted_client, name: client2}
+resources:
+  master: {memory: 2500m, memory-swap: 5000m}
+  trusted_master: {memory: 2500m, memory-swap: 5000m}
+  client: {memory: 1536m, memory-swap: 2048m}
+  trusted_client: {memory: 1536m, memory-swap: 2048m}
+run:
+  mode: integration
+  setup_dns: true
+  tests:
+    - test_integration/test_kuipa_ipa_trust.py
+vm:
+  backend: qemu
+  dns: [8.8.8.8, 1.1.1.1]
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  disk: 40G
+  selinux: enforcing
+  copr: [abbra/pqc]
+  guest_packages: [ipa-distro, ipacta]
