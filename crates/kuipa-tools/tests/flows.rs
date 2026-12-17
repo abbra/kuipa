@@ -1984,6 +1984,24 @@ fn assert_b_through_kdc_proxy(paths: &TempRoot, result: &serde_json::Value) {
     );
 }
 
+/// Install B: the anchors file carries B's heads beside its thumbprints.
+fn install_b_with_heads(
+    paths: &TempRoot,
+    b_pin: tang_pqc::Thumbprint,
+    b_head: (u64, kuipa_enroll::merkle::Hash),
+) -> serde_json::Value {
+    let result = flows::trusted_realms(paths).unwrap();
+    assert_eq!(
+        result["trusted_realms"][0]["status"], "installed",
+        "{result}"
+    );
+    let pins = kuipa_tools::paths::read_anchor_pins(&paths.trust_anchors("B.TEST")).unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].anchor, b_pin);
+    assert_eq!(pins[0].heads, vec![b_head], "B's head is pinned");
+    result
+}
+
 /// Realm A's trust of B, with B's heads, once A's server is up.
 fn trust_heads_tail(state: TrustHeads) {
     let TrustHeads {
@@ -2044,18 +2062,7 @@ fn trust_heads_tail(state: TrustHeads) {
     )
     .unwrap();
 
-    // Install B: the anchors file carries B's heads beside its
-    // thumbprints.
-    let result = flows::trusted_realms(&paths).unwrap();
-    assert_eq!(
-        result["trusted_realms"][0]["status"], "installed",
-        "{result}"
-    );
-    let pins = kuipa_tools::paths::read_anchor_pins(&paths.trust_anchors("B.TEST")).unwrap();
-    assert_eq!(pins.len(), 1);
-    assert_eq!(pins[0].anchor, b_pin);
-    assert_eq!(pins[0].heads, vec![b_head], "B's head is pinned");
-
+    let result = install_b_with_heads(&paths, b_pin, b_head);
     assert_b_through_kdc_proxy(&paths, &result);
 
     // B's next refresh verifies through the pinned head with no
