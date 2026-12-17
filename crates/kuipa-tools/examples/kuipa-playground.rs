@@ -605,6 +605,7 @@ fn start_trusted(
     };
     let info = RealmInfo {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: TRUSTED_REALM.into(),
         domain: TRUSTED_DOMAIN.into(),
@@ -719,6 +720,7 @@ fn start_servers(
         };
         let info = RealmInfo {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: REALM.into(),
             domain: DOMAIN.into(),
@@ -868,6 +870,7 @@ fn start_chain_servers(
         };
         let info = RealmInfo {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: REALM.into(),
             domain: DOMAIN.into(),

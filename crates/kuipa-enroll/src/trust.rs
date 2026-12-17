@@ -32,7 +32,7 @@ use tang_pqc::{ExchangeKey, ExchangeKeyPair, KemAlg, SigningKey, Thumbprint, b64
 use crate::delegation::Delegation;
 use crate::enrollment::Secret;
 use crate::error::{Error, Result};
-use crate::realm::{IdRange, TrustedRealm, VerifiedRealm, check_ranges};
+use crate::realm::{IdRange, TrustedRealm, VerifiedRealm, check_flat_name, check_ranges};
 
 /// Domain of all trust derivations.
 pub const DOMAIN: Domain = Domain::new("ipa-ku-trust/v1");
@@ -211,8 +211,9 @@ pub(crate) fn secret_hash(secret: &[u8], direction: TrustDirection) -> Result<In
 }
 
 /// Encode a realm's description:
-/// `realm ‖ domain ‖ n[server] ‖ n[anchor] ‖ sid ‖ n[base ‖ size]`
-/// (`sid` empty when the realm has none, the ID ranges' `u32`s big-endian).
+/// `realm ‖ domain ‖ n[server] ‖ n[anchor] ‖ sid ‖ flat ‖ n[base ‖ size]`
+/// (`sid` and `flat` empty when the realm has none, the ID ranges' `u32`s
+/// big-endian).
 fn put_realm(w: &mut Writer, r: &TrustedRealm) -> Result<()> {
     let count = |n: usize| u8::try_from(n).map_err(|_| Error::Malformed("too many entries"));
     w.str(&r.realm).str(&r.domain).u8(count(r.servers.len())?);
@@ -225,6 +226,7 @@ fn put_realm(w: &mut Writer, r: &TrustedRealm) -> Result<()> {
     }
     // The domain SID, empty for none: a SID is never empty.
     w.str(r.sid.as_deref().unwrap_or_default());
+    w.str(r.flat_name.as_deref().unwrap_or_default());
     w.u8(count(r.ranges.len())?);
     for range in &r.ranges {
         w.fixed(&range.base.to_be_bytes())
@@ -239,6 +241,8 @@ fn get_realm(r: &mut Reader) -> Result<TrustedRealm> {
     let servers = r.list(|r| r.str().map(str::to_owned))?;
     let anchors = r.list(|r| r.fixed().map(Thumbprint::from_bytes))?;
     let sid = Some(r.str()?.to_owned()).filter(|s| !s.is_empty());
+    let flat_name = Some(r.str()?.to_owned()).filter(|s| !s.is_empty());
+    check_flat_name(flat_name.as_deref())?;
     let ranges = r.list(|r| {
         Ok(IdRange {
             base: u32::from_be_bytes(r.fixed()?),
@@ -249,6 +253,7 @@ fn get_realm(r: &mut Reader) -> Result<TrustedRealm> {
     check_ranges(&ranges)?;
     Ok(TrustedRealm {
         sid,
+        flat_name,
         ranges,
         realm,
         domain,
@@ -701,6 +706,7 @@ mod tests {
         .unwrap();
         let info = RealmInfo {
             sid: sid.map(str::to_owned),
+            flat_name: Some(format!("{}X", name.split('.').next().unwrap())),
             ranges: ranges.to_vec(),
             realm: name.into(),
             domain: name.to_ascii_lowercase(),
@@ -1006,6 +1012,12 @@ mod tests {
             let est = pending.finish(&response).unwrap();
             assert_eq!(est.partner.sid.as_deref(), b_sid);
             assert_eq!(dir.recorded.lock().unwrap()[0].0.sid.as_deref(), a_sid);
+            // The partners' stored NetBIOS names travel too.
+            assert_eq!(est.partner.flat_name.as_deref(), Some("BX"));
+            assert_eq!(
+                dir.recorded.lock().unwrap()[0].0.flat_name.as_deref(),
+                Some("AX")
+            );
         }
     }
 

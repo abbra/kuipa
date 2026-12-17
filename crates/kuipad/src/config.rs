@@ -146,6 +146,7 @@ impl TrustConfig {
     /// (DESIGN-claim-logs.md §3).
     fn trusted_realm(&self) -> Result<TrustedRealm, Error> {
         Ok(TrustedRealm {
+            flat_name: None,
             sid: self.sid.clone(),
             ranges: Vec::new(),
             realm: self.realm.clone(),
@@ -289,6 +290,7 @@ impl Config {
             Ok(certs)
         };
         let info = RealmInfo {
+            flat_name: None,
             sid: self.sid.clone(),
             ranges: Vec::new(),
             realm: self.realm.clone(),

@@ -109,6 +109,12 @@ pub struct RealmInfo {
     /// SID on the trusted domain object, so a trusting realm needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
+    /// This realm's `NetBIOS` (flat) name, as stored in its Samba domain
+    /// entry: FreeIPA's KDC compares the PAC's logon domain with the one on
+    /// the trusted domain object, and an administrator may have chosen a
+    /// name that is not the first DNS label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_name: Option<String>,
     /// This realm's local POSIX ID ranges: what a trusting FreeIPA turns
     /// into the ID range of the trusted domain.  Empty where unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -293,6 +299,9 @@ pub struct TrustedRealm {
     /// has one: what FreeIPA's KDC checks the PAC of its tickets against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
+    /// Its `NetBIOS` (flat) name, when it advertises one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_name: Option<String>,
     /// Its local POSIX ID ranges (at most 16, none overlapping), which
     /// FreeIPA turns into the ID range of the trusted domain.  Empty
     /// where unknown.
@@ -314,6 +323,25 @@ pub fn is_domain_sid(sid: &str) -> bool {
             p.bytes().all(|b| b.is_ascii_digit())
                 && p.parse::<u32>().is_ok_and(|n| n.to_string() == *p)
         })
+}
+
+/// Whether `name` is a usable `NetBIOS` name: 1 to 15 printable ASCII
+/// characters, none of the principal-name separators `/`, `@` and `\`.  Dots
+/// are fine (some deployments name the domain after its realm).
+#[must_use]
+pub fn is_netbios_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'/' | b'@' | b'\\'))
+}
+
+pub(crate) fn check_flat_name(name: Option<&str>) -> Result<()> {
+    if name.is_none_or(is_netbios_name) {
+        Ok(())
+    } else {
+        Err(Error::Malformed("NetBIOS name"))
+    }
 }
 
 fn check_sid(sid: Option<&str>) -> Result<()> {
@@ -345,6 +373,7 @@ impl TrustedRealm {
             .ok()
             .filter(|t| t.kdc_proxy.as_ref().is_none_or(|p| p.validate().is_ok()))
             .filter(|t| check_sid(t.sid.as_deref()).is_ok())
+            .filter(|t| check_flat_name(t.flat_name.as_deref()).is_ok())
             .filter(|t| check_ranges(&t.ranges).is_ok())
             .ok_or(Error::Malformed("trusted realm"))
     }
@@ -370,6 +399,7 @@ impl TrustedRealm {
             return Err(Error::Malformed("trusted realm"));
         }
         check_sid(self.sid.as_deref())?;
+        check_flat_name(self.flat_name.as_deref())?;
         check_ranges(&self.ranges)
     }
 
@@ -421,6 +451,7 @@ impl RealmInfo {
             trusts: Vec::new(),
             kdc_proxy: None,
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
         }
     }
@@ -453,6 +484,7 @@ impl RealmInfo {
             p.validate()?;
         }
         check_sid(self.sid.as_deref())?;
+        check_flat_name(self.flat_name.as_deref())?;
         check_ranges(&self.ranges)?;
         for (list, certs) in [
             ("CA certificate", &self.ca_certs),
@@ -1145,6 +1177,14 @@ fn realm_section(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn netbios_names_may_have_dots_but_not_principal_separators() {
+        assert!(is_netbios_name("LABIPA.TEST"));
+        for bad in ["", "A/B", "A@B", "A\\B", "A\nB", "ÅB", "SIXTEENCHARSLONG"] {
+            assert!(!is_netbios_name(bad), "{bad:?}");
+        }
+    }
+
     use tang_pqc::{KemAlg, SignatureAlg};
 
     use super::*;
@@ -1182,6 +1222,7 @@ pub(crate) mod tests {
         let ca = include_bytes!("../tests/data/ipa-ca.der").to_vec();
         let info = RealmInfo {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: "EXAMPLE.TEST".into(),
             domain: "example.test".into(),
@@ -1222,6 +1263,7 @@ pub(crate) mod tests {
     fn trusted(realm: &str, anchor: Thumbprint) -> TrustedRealm {
         TrustedRealm {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: realm.into(),
             domain: realm.to_ascii_lowercase(),
@@ -1275,6 +1317,7 @@ pub(crate) mod tests {
 
         let mut info = RealmInfo {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: "EXAMPLE.TEST".into(),
             domain: "example.test".into(),
@@ -1801,6 +1844,7 @@ pub(crate) mod tests {
         let a = *test_realm("ipa1.example.test").anchor.public().thumbprint();
         let mut t = TrustedRealm {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: "B.TEST".into(),
             domain: "b.test".into(),
@@ -1876,6 +1920,7 @@ pub(crate) mod tests {
         let a = *test_realm("ipa1.example.test").anchor.public().thumbprint();
         let mut t = TrustedRealm {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: "B.TEST".into(),
             domain: "b.test".into(),
@@ -1942,6 +1987,7 @@ pub(crate) mod tests {
         };
         let t = TrustedRealm {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: "B.TEST".into(),
             domain: "b.test".into(),
