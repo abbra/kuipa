@@ -206,6 +206,18 @@ fn own_sid(
     }
 }
 
+/// This realm's stored `NetBIOS` name to advertise; a directory that cannot
+/// tell leaves it out (partners then derive it), never fails the command.
+fn own_flat_name(cfg: &Config, directory: &dyn kuipa_enroll::server::Directory) -> Option<String> {
+    directory.flat_name().unwrap_or_else(|e| {
+        tracing::warn!(
+            "cannot read the NetBIOS name of {} ({e}); not advertising it",
+            cfg.realm
+        );
+        None
+    })
+}
+
 /// This realm's local POSIX ID ranges to advertise, from the directory;
 /// a directory that cannot tell leaves them out, never fails the command.
 fn own_ranges(
@@ -251,6 +263,7 @@ async fn serve(cfg: Config) -> Result<(), Error> {
     )?;
     let mut info = cfg.realm_info(servers, anchor.as_ref().map(|a| *a.public().thumbprint()))?;
     info.sid = own_sid(&cfg, info.sid.take(), &*directory);
+    info.flat_name = own_flat_name(&cfg, &*directory);
     info.ranges = own_ranges(&cfg, &*directory);
     let ca_certs = info.ca_certs.clone();
     let ledger = open_ledger(
@@ -460,6 +473,7 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
         anchor.as_ref().map(|a| *a.public().thumbprint()),
     )?;
     info.sid = own_sid(cfg, info.sid.take(), &directory);
+    info.flat_name = own_flat_name(cfg, &directory);
     info.ranges = own_ranges(cfg, &directory);
     // What the system crypto policy allows, as tang_pqc's default narrows to.
     let policy = tang_pqc::Policy::from_system()?;

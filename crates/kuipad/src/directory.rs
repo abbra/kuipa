@@ -617,6 +617,15 @@ impl LdapDirectory {
     /// entry (`ipaNTFlatName`, which an administrator may have chosen), or
     /// the one IPA would derive from the realm where there is no such entry.
     fn local_flat_name(&self, conn: &mut LdapConnection) -> Result<String, DirectoryError> {
+        Ok(self
+            .stored_flat_name(conn)?
+            .unwrap_or_else(|| ipa_trust::make_netbios_name(&self.cfg.realm)))
+    }
+
+    fn stored_flat_name(
+        &self,
+        conn: &mut LdapConnection,
+    ) -> Result<Option<String>, DirectoryError> {
         let domains = conn.search(
             &self.cfg.basedn,
             Scope::Subtree,
@@ -626,10 +635,7 @@ impl LdapDirectory {
         Ok(domains
             .iter()
             .find_map(|d| d.first("ipaNTFlatName"))
-            .map_or_else(
-                || ipa_trust::make_netbios_name(&self.cfg.realm),
-                str::to_owned,
-            ))
+            .map(str::to_owned))
     }
 
     /// Create the TDO at `dn`; one that exists (a renewed trust) has its
@@ -1842,7 +1848,12 @@ impl Directory for LdapDirectory {
         let password = kuipa_enroll::trust::secret_text(&SecretBuf::from_slice(secret));
         let mut conn = self.service_conn()?;
         let domain = partner.domain.to_ascii_lowercase();
-        let remote_flat = ipa_trust::make_netbios_name(&domain);
+        // The partner's stored name, which its PAC carries; the derived one
+        // only for a partner that does not advertise it.
+        let remote_flat = partner
+            .flat_name
+            .clone()
+            .unwrap_or_else(|| ipa_trust::make_netbios_name(&domain));
         let tdo_dn = format!(
             "cn={},cn=ad,cn=trusts,{}",
             dn_escape(&domain),
@@ -1921,6 +1932,10 @@ impl Directory for LdapDirectory {
             return Err(format!("{dn}: {sid:?} is not a domain SID").into());
         }
         Ok(Some(sid.to_owned()))
+    }
+
+    fn flat_name(&self) -> Result<Option<String>, DirectoryError> {
+        self.stored_flat_name(&mut self.service_conn()?)
     }
 
     fn id_ranges(&self) -> Result<Vec<kuipa_enroll::realm::IdRange>, DirectoryError> {
