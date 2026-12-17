@@ -253,6 +253,7 @@ pub async fn refresh(
                         // Its domain SID; one it once advertised is kept
                         // where this advertisement has none.
                         sid: info.sid.clone().or_else(|| partner.sid.clone()),
+                        flat_name: info.flat_name.clone().or_else(|| partner.flat_name.clone()),
                         ranges: if info.ranges.is_empty() {
                             partner.ranges.clone()
                         } else {

@@ -788,6 +788,17 @@ pub trait Directory {
         Ok(None)
     }
 
+    /// This realm's stored `NetBIOS` name, which a trusting realm must
+    /// record on its trusted domain object; `None` where the directory has
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// Any failure to read it.
+    fn flat_name(&self) -> Result<Option<String>, DirectoryError> {
+        Ok(None)
+    }
+
     /// This realm's local POSIX ID ranges, which a trusting realm needs
     /// for the ID range of the trusted domain; none where the directory
     /// has none.
@@ -3392,6 +3403,7 @@ impl EnrollServer {
             heads: self.heads(),
             kdc_proxy: self.info.kdc_proxy.clone(),
             sid: self.info.sid.clone(),
+            flat_name: self.info.flat_name.clone(),
             ranges: self.info.ranges.clone(),
         }
     }

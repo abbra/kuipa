@@ -587,6 +587,7 @@ fn server(anchor: &SigningKey, fqdn: &str) -> (EnrollServer, Delegation) {
         },
         RealmInfo {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: REALM.into(),
             domain: "example.test".into(),

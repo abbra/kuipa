@@ -309,6 +309,7 @@ fn start_ipa_server(
     };
     let info = RealmInfo {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: REALM.into(),
         domain: "example.test".into(),

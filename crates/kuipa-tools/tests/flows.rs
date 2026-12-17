@@ -192,6 +192,7 @@ fn server_keys(anchor: &SigningKey, fqdn: &str) -> (ServerKeys, RealmInfo, Deleg
         },
         RealmInfo {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: REALM.into(),
             domain: "example.test".into(),
@@ -1330,6 +1331,7 @@ fn advertisement_lists_details_landmarks_and_an_anchor_index() {
     let other_pin = *other.public().thumbprint();
     info.trusts = vec![kuipa_enroll::realm::TrustedRealm {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
@@ -2021,6 +2023,7 @@ fn trust_heads_tail(state: TrustHeads) {
     // heads B's advertisement carries for its anchors.
     let partner = kuipa_enroll::realm::TrustedRealm {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
@@ -2165,6 +2168,7 @@ fn trusted_realms_pins_and_uses_the_partners_heads() {
     };
     let b_info = RealmInfo {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
@@ -3063,6 +3067,7 @@ fn enrolled(paths: &Paths, servers: &[&str]) {
 fn info_named(server: &str, anchors: &[tang_pqc::Thumbprint]) -> RealmInfo {
     RealmInfo {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: REALM.into(),
         domain: "example.test".into(),
@@ -3221,6 +3226,7 @@ fn forged_head_tail(state: ForgedHeads) {
     // A advertises B with a head B never signed.
     info.trusts = vec![kuipa_enroll::realm::TrustedRealm {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),
@@ -3350,6 +3356,7 @@ fn a_forged_partner_head_is_not_pinned() {
     b_delegation.add(b_vouch.proof(&b_claim, b.public()).unwrap());
     let b_info = RealmInfo {
         sid: None,
+        flat_name: None,
         ranges: Vec::new(),
         realm: "B.TEST".into(),
         domain: "b.test".into(),

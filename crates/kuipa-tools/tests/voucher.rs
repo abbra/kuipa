@@ -102,6 +102,7 @@ impl Ipa {
     fn start_named(realm: &Arc<Realm>, public: &str, name: &str) -> Self {
         let info = RealmInfo {
             sid: None,
+            flat_name: None,
             ranges: Vec::new(),
             realm: REALM.into(),
             domain: "voucher.test".into(),

@@ -568,6 +568,7 @@ mod tests {
             };
             let info = RealmInfo {
                 sid: None,
+                flat_name: None,
                 ranges: Vec::new(),
                 realm: "EXAMPLE.TEST".into(),
                 domain: "example.test".into(),
