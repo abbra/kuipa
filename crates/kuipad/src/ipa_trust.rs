@@ -293,6 +293,21 @@ mod tests {
     }
 
     #[test]
+    fn both_sides_name_the_trust_accounts_alike_with_custom_names() {
+        // A's trust account on B's KDC is what A's keytab holds, and what
+        // B's own record of A names: one flat name each, even when neither
+        // is the DNS label.
+        let (a_flat, b_flat) = ("LABROOT.X", "LABSUB1");
+        let on_a = trust_principals("A.TEST", a_flat, "B.TEST", b_flat, TrustDirection::Both);
+        let on_b = trust_principals("B.TEST", b_flat, "A.TEST", a_flat, TrustDirection::Both);
+        // A's local-flat principal lives in B's realm, as B's remote-flat one.
+        let id = |p: &TrustPrincipal| (p.name.clone(), p.alias.clone());
+        assert_eq!(id(&on_a[1]), id(&on_b[3]));
+        assert_eq!(id(&on_a[3]), id(&on_b[1]));
+        assert_eq!(on_a[1].alias.as_deref(), Some("LABROOT.X$@B.TEST"));
+    }
+
+    #[test]
     fn netbios_names_match_the_reference() {
         assert_eq!(make_netbios_name("a-b_c.test"), "A-BC");
         assert_eq!(
