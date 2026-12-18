@@ -138,6 +138,9 @@ pub struct TrustConfig {
     /// Its domain SID (`S-1-5-21-…`), when it has one.
     #[serde(default)]
     pub sid: Option<String>,
+    /// Its `NetBIOS` name, when it is not the first label of its domain.
+    #[serde(default)]
+    pub flat_name: Option<String>,
 }
 
 impl TrustConfig {
@@ -146,7 +149,7 @@ impl TrustConfig {
     /// (DESIGN-claim-logs.md §3).
     fn trusted_realm(&self) -> Result<TrustedRealm, Error> {
         Ok(TrustedRealm {
-            flat_name: None,
+            flat_name: self.flat_name.clone(),
             sid: self.sid.clone(),
             ranges: Vec::new(),
             realm: self.realm.clone(),
