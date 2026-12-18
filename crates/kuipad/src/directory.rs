@@ -632,10 +632,13 @@ impl LdapDirectory {
             "(objectClass=ipaNTDomainAttrs)",
             &["ipaNTFlatName"],
         )?;
-        Ok(domains
-            .iter()
-            .find_map(|d| d.first("ipaNTFlatName"))
-            .map(str::to_owned))
+        let Some(name) = domains.iter().find_map(|d| d.first("ipaNTFlatName")) else {
+            return Ok(None);
+        };
+        if !kuipa_enroll::realm::is_netbios_name(name) {
+            return Err(format!("ipaNTFlatName {name:?} is not a usable NetBIOS name").into());
+        }
+        Ok(Some(name.to_owned()))
     }
 
     /// Create the TDO at `dn`; one that exists (a renewed trust) has its
