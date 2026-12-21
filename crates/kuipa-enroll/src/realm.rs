@@ -1097,6 +1097,7 @@ pub fn krb5_conf(realm: &str, domain: &str, kdcs: &[&str], pkinit_anchors_file: 
         "    rdns = false",
         "    dns_canonicalize_hostname = false",
         "    udp_preference_limit = 0",
+        "    forwardable = true",
         "",
     ]
     .join("\n");
@@ -1584,6 +1585,7 @@ pub(crate) mod tests {
             &Deployment::servers(&["ipa1.example.test".into()]),
         );
         assert!(conf.contains("default_realm = EXAMPLE.TEST"));
+        assert!(conf.contains("    forwardable = true\n"));
         assert!(conf.contains("        kdc = ipa1.example.test:88\n"));
         assert!(conf.contains("pkinit_anchors = FILE:/tmp/anchors.pem"));
         assert_eq!(
