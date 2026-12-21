@@ -280,6 +280,7 @@ impl Context {
                 realm.as_ptr(),
                 opt.1,
             );
+            ffi::krb5_get_init_creds_opt_set_forwardable(opt.1, 1);
         }
         let asked = password.map_or_else(
             || {
@@ -986,6 +987,7 @@ pub fn ticket(
             // SAFETY: every handle is live; `answers` outlives the exchange
             // below, which is the only thing that reads the pointer.
             unsafe {
+                ffi::krb5_get_init_creds_opt_set_forwardable(opt.1, 1);
                 ctx.check(
                     ffi::krb5_get_init_creds_opt_set_responder(
                         ctx.0,
