@@ -284,6 +284,12 @@ unsafe extern "C" {
         opt: *mut Krb5GetInitCredsOpt,
     ) -> c_int;
     pub(crate) fn krb5_get_init_creds_opt_free(context: Krb5Context, opt: Krb5GetInitCredsOpt);
+    /// Request forwardable tickets (`KDC_OPT_FORWARDABLE`), needed when the
+    /// target service delegates the caller's identity with S4U2Proxy.
+    pub(crate) fn krb5_get_init_creds_opt_set_forwardable(
+        opt: Krb5GetInitCredsOpt,
+        forwardable: c_int,
+    );
     /// MIT's setter returns `errcode_t`; Heimdal's is `void`.
     #[cfg(mit_kerberos)]
     pub(crate) fn krb5_get_init_creds_opt_set_anonymous(
