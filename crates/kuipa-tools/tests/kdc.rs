@@ -1911,12 +1911,16 @@ fn collection_through_kuipa(world: &Scenario, conf_path: &Path) {
         answer: b"wrong",
         asked: std::cell::RefCell::new(Vec::new()),
     };
+    let ccache_path = conf_path
+        .parent()
+        .expect("conf_path has parent")
+        .join("forwardable.ccache");
     kuipa_gssapi::ticket(
         conf_path,
         ADMIN,
         Some(b"Admin123"),
         &format!("ipa-ku/{SERVER}@{REALM}"),
-        "MEMORY:quiet",
+        &format!("FILE:{}", ccache_path.display()),
         &quiet,
     )
     .expect("the secret brought authenticates");
@@ -1924,6 +1928,27 @@ fn collection_through_kuipa(world: &Scenario, conf_path: &Path) {
         quiet.asked.borrow().is_empty(),
         "nothing was asked of a join that brought its secret: {:?}",
         quiet.asked.borrow()
+    );
+    let klist = std::process::Command::new("klist")
+        .args(["-f", "-c"])
+        .arg(&ccache_path)
+        .env("KRB5_CONFIG", conf_path)
+        .output()
+        .expect("klist");
+    let _ = std::fs::remove_file(&ccache_path);
+    assert!(
+        klist.status.success(),
+        "klist failed: {}",
+        String::from_utf8_lossy(&klist.stderr)
+    );
+    let klist_out = String::from_utf8_lossy(&klist.stdout);
+    let flags_line = klist_out
+        .lines()
+        .find(|l| l.contains("Flags:"))
+        .unwrap_or_else(|| panic!("no Flags line in klist output:\n{klist_out}"));
+    assert!(
+        flags_line.contains('F'),
+        "ticket must be forwardable (for S4U2Proxy), got:\n{klist_out}"
     );
     // A factor nobody can be asked for is named as the reason, not libkrb5's
     // generic preauthentication failure.
