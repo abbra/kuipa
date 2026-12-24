@@ -184,6 +184,10 @@ fn establish_trust(s: &Setup) {
         .unwrap();
     assert!(recorded, "A's directory records the trust and its keys");
     assert_eq!(established.partner.realm, B);
+    // B keeps it pending until its administrator confirms it with the
+    // code A's side printed.
+    assert_eq!(s.dir_b.trusted_realms().unwrap().len(), 0);
+    kuipa_enroll::trust::confirm(&*s.dir_b, "a.test", established.confirmation, now()).unwrap();
     assert_eq!(
         s.dir_b.trusted_realms().unwrap()[0].realm,
         A,

@@ -45,6 +45,8 @@ pub(crate) struct KdcDirectory {
     pub invitations: Mutex<HashMap<[u8; 48], u64>>,
     /// Recorded trusted realms.
     pub trusts: Mutex<Vec<TrustedRealm>>,
+    /// Trusts awaiting the administrator's confirmation (stored forms).
+    pub pending_trusts: Mutex<Vec<Vec<u8>>>,
     /// User seals.
     pub seals: Mutex<HashMap<SealId, Seal>>,
     /// Locked principals (`nsAccountLock`).
@@ -112,6 +114,7 @@ impl KdcDirectory {
             hostgroups: Mutex::new(HashMap::new()),
             invitations: Mutex::new(HashMap::new()),
             trusts: Mutex::new(Vec::new()),
+            pending_trusts: Mutex::new(Vec::new()),
             seals: Mutex::new(HashMap::new()),
             locked: Mutex::new(HashSet::new()),
             unlocks: Mutex::new(HashMap::new()),
@@ -796,6 +799,31 @@ impl Directory for KdcDirectory {
             Some(not_after) if not_after > now => Ok(()),
             _ => Err("unknown, used or expired trust invitation".into()),
         }
+    }
+
+    fn add_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+        self.pending_trusts.lock().unwrap().push(record.to_vec());
+        Ok(())
+    }
+
+    fn pending_trusts(&self) -> Result<Vec<native_ossl::util::SecretBuf>, DirectoryError> {
+        Ok(self
+            .pending_trusts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| native_ossl::util::SecretBuf::from_slice(r))
+            .collect())
+    }
+
+    fn remove_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+        let mut pending = self.pending_trusts.lock().unwrap();
+        let at = pending
+            .iter()
+            .position(|r| r == record)
+            .ok_or("the pending trust is already confirmed or gone")?;
+        pending.remove(at);
+        Ok(())
     }
 
     /// The cross-realm keys in this KDC, from the secret's text form, as
