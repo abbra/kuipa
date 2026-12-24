@@ -34,6 +34,7 @@ use crate::delegation::Delegation;
 use crate::enrollment::Secret;
 use crate::error::{Error, Result};
 use crate::realm::{IdRange, TrustedRealm, VerifiedRealm, check_flat_name, check_ranges};
+use crate::server::{Directory, DirectoryError};
 
 /// Domain of all trust derivations.
 pub const DOMAIN: Domain = Domain::new("ipa-ku-trust/v1");
@@ -528,6 +529,13 @@ impl ConfirmationCode {
         ))
     }
 
+    /// What B stores: a hash of the code, compared in constant time.
+    fn hash(self) -> Result<InvitationHash> {
+        Ok(primitives::sha384(&[
+            CONFIRM_LABEL,
+            format!("{:08}", self.0).as_bytes(),
+        ])?)
+    }
 }
 
 impl std::fmt::Display for ConfirmationCode {
@@ -539,6 +547,204 @@ impl std::fmt::Display for ConfirmationCode {
 impl std::fmt::Debug for ConfirmationCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ConfirmationCode({self})")
+    }
+}
+
+/// How long B keeps an unconfirmed trust.
+pub const PENDING_LIFETIME: u64 = 7 * 24 * 3600;
+
+/// A trust B accepted and holds until its administrator confirms it: the
+/// partner, the direction, the shared secret, and the hash of the code.
+///
+/// Its stored form carries the trust secret: only the daemon may read it.
+pub struct PendingConfirmation {
+    /// The partner, as its request described it.
+    pub partner: TrustedRealm,
+    /// The direction, from this (the inviting) realm's perspective.
+    pub direction: TrustDirection,
+    secret: SecretBuf,
+    code_hash: InvitationHash,
+    /// Until when it may be confirmed (Unix seconds).
+    pub not_after: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingJson {
+    partner: serde_json::Value,
+    direction: u8,
+    secret: String,
+    code: String,
+    not_after: u64,
+}
+
+impl PendingConfirmation {
+    pub(crate) fn new(
+        partner: TrustedRealm,
+        direction: TrustDirection,
+        secret: SecretBuf,
+        code: ConfirmationCode,
+        not_after: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            partner,
+            direction,
+            secret,
+            code_hash: code.hash()?,
+            not_after,
+        })
+    }
+
+    /// The stored form, JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if the partner does not serialise.
+    pub fn to_record(&self) -> Result<SecretBuf> {
+        let json = PendingJson {
+            partner: serde_json::from_str(&self.partner.to_json())
+                .map_err(|_| Error::Malformed("pending trust"))?,
+            direction: self.direction as u8,
+            secret: b64::encode(self.secret.as_ref()),
+            code: native_ossl::util::hex_encode(self.code_hash),
+            not_after: self.not_after,
+        };
+        Ok(SecretBuf::new(
+            serde_json::to_vec(&json).map_err(|_| Error::Malformed("pending trust"))?,
+        ))
+    }
+
+    /// Parse the stored form.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`].
+    pub fn from_record(record: &[u8]) -> Result<Self> {
+        let malformed = || Error::Malformed("pending trust");
+        let json: PendingJson = serde_json::from_slice(record).map_err(|_| malformed())?;
+        let partner = TrustedRealm::from_json(json.partner.to_string().as_bytes())?;
+        let direction = match json.direction {
+            2 => TrustDirection::Outbound,
+            3 => TrustDirection::Both,
+            _ => return Err(malformed()),
+        };
+        let code = native_ossl::util::hex_decode(&json.code).map_err(|_| malformed())?;
+        Ok(Self {
+            partner,
+            direction,
+            secret: SecretBuf::new(b64::decode(&json.secret).map_err(|_| malformed())?),
+            code_hash: code.try_into().map_err(|_| malformed())?,
+            not_after: json.not_after,
+        })
+    }
+
+    fn matches(&self, domain: &str, code: ConfirmationCode, now: u64) -> Result<bool> {
+        Ok(self.partner.domain.eq_ignore_ascii_case(domain)
+            && self.not_after > now
+            && native_ossl::util::ct_eq(&self.code_hash, &code.hash()?))
+    }
+}
+
+impl std::fmt::Debug for PendingConfirmation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingConfirmation")
+            .field("partner", &self.partner.realm)
+            .field("direction", &self.direction)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Confirm the pending trust with `domain` whose code is `code`: record it
+/// as [`Directory::record_trust`] does and drop the pending record.
+///
+/// A realm or domain that already has a trust is refused, unless it is a
+/// trust kuipa recorded and the new description shares an anchor with the
+/// recorded one (a renewal).  A trust recorded otherwise (`ipa trust-add
+/// --trust_secret`, Active Directory) is never replaced.
+///
+/// # Errors
+///
+/// No pending trust with that domain and code, a refused replacement, or a
+/// directory failure.
+pub fn confirm(
+    directory: &dyn Directory,
+    domain: &str,
+    code: ConfirmationCode,
+    now: u64,
+) -> std::result::Result<TrustedRealm, DirectoryError> {
+    let mut found = None;
+    for record in prune_pending(directory, now)? {
+        let Ok(pending) = PendingConfirmation::from_record(record.as_ref()) else {
+            continue;
+        };
+        if pending.matches(domain, code, now)? {
+            found = Some((record, pending));
+            break;
+        }
+    }
+    let (record, pending) =
+        found.ok_or("no pending trust with this domain and confirmation code")?;
+    check_replacement(directory, &pending.partner)?;
+    // Removing the exact value succeeds for one caller only.
+    directory.remove_pending_trust(record.as_ref())?;
+    if let Err(e) =
+        directory.record_trust(&pending.partner, pending.secret.as_ref(), pending.direction)
+    {
+        // Put it back, so it can be confirmed once the directory works.
+        if let Err(restore) = directory.add_pending_trust(record.as_ref()) {
+            return Err(format!("{e}; and the pending trust is lost: {restore}").into());
+        }
+        return Err(e);
+    }
+    Ok(pending.partner)
+}
+
+/// Remove the pending trusts that expired (they hold trust secrets no one
+/// will use), and return the others.  A removal that fails is left for the
+/// next call: another server may have removed it first.
+///
+/// # Errors
+///
+/// The pending trusts cannot be read.
+pub fn prune_pending(
+    directory: &dyn Directory,
+    now: u64,
+) -> std::result::Result<Vec<SecretBuf>, DirectoryError> {
+    let mut live = Vec::new();
+    for record in directory.pending_trusts()? {
+        match PendingConfirmation::from_record(record.as_ref()) {
+            Ok(p) if p.not_after <= now => {
+                // Failing to remove it only delays it to the next call.
+                directory.remove_pending_trust(record.as_ref()).ok();
+            }
+            _ => live.push(record),
+        }
+    }
+    Ok(live)
+}
+
+/// Refuse to replace a trust unless it is a renewal of one kuipa recorded.
+fn check_replacement(
+    directory: &dyn Directory,
+    partner: &TrustedRealm,
+) -> std::result::Result<(), DirectoryError> {
+    let recorded = directory.trusted_realms()?;
+    let existing = recorded.iter().find(|t| {
+        t.realm.eq_ignore_ascii_case(&partner.realm)
+            || t.domain.eq_ignore_ascii_case(&partner.domain)
+    });
+    match existing {
+        Some(t) if t.anchors.iter().any(|a| partner.anchors.contains(a)) => Ok(()),
+        Some(t) => Err(format!(
+            "{} is already trusted with other anchors; delete that trust first",
+            t.realm
+        )
+        .into()),
+        None if directory.has_trusted_domain(&partner.domain)? => Err(format!(
+            "a trust with {} exists that kuipa did not record; delete it first",
+            partner.domain
+        )
+        .into()),
+        None => Ok(()),
     }
 }
 
@@ -745,7 +951,10 @@ mod tests {
     #[derive(Default)]
     struct Trusts {
         invitations: Mutex<HashMap<[u8; 48], u64>>,
+        pending: Mutex<Vec<Vec<u8>>>,
         recorded: Mutex<Vec<(TrustedRealm, Vec<u8>, TrustDirection)>>,
+        /// Trusted domain objects kuipa did not record.
+        foreign: Mutex<Vec<String>>,
         level: Mutex<Option<u32>>,
     }
 
@@ -767,18 +976,62 @@ mod tests {
                 _ => Err("unknown, used or expired invitation".into()),
             }
         }
+        fn add_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+            self.pending.lock().unwrap().push(record.to_vec());
+            Ok(())
+        }
+        fn pending_trusts(&self) -> Result<Vec<SecretBuf>, DirectoryError> {
+            Ok(self
+                .pending
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| SecretBuf::from_slice(r))
+                .collect())
+        }
+        fn remove_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+            let mut pending = self.pending.lock().unwrap();
+            let at = pending
+                .iter()
+                .position(|r| r == record)
+                .ok_or("no such pending trust")?;
+            pending.remove(at);
+            Ok(())
+        }
+        fn has_trusted_domain(&self, domain: &str) -> Result<bool, DirectoryError> {
+            Ok(self.foreign.lock().unwrap().iter().any(|d| d == domain)
+                || self
+                    .recorded
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(t, ..)| t.domain == domain))
+        }
         fn record_trust(
             &self,
             partner: &TrustedRealm,
             secret: &[u8],
             direction: TrustDirection,
         ) -> Result<(), DirectoryError> {
-            self.recorded
-                .lock()
-                .unwrap()
-                .push((partner.clone(), secret.to_vec(), direction));
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.retain(|(t, ..)| t.realm != partner.realm);
+            recorded.push((partner.clone(), secret.to_vec(), direction));
             Ok(())
         }
+        fn trusted_realms(&self) -> Result<Vec<TrustedRealm>, DirectoryError> {
+            Ok(self
+                .recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(t, ..)| t.clone())
+                .collect())
+        }
+    }
+
+    /// B's administrator confirms the trust with A's code.
+    fn confirm_a(dir: &Trusts, est: &Established) {
+        confirm(dir, "a.test", est.confirmation, now()).unwrap();
     }
 
     struct Realm {
@@ -909,6 +1162,23 @@ mod tests {
         let est = pending
             .finish(&TrustResponse::from_bytes(&response.to_bytes()).unwrap())
             .unwrap();
+
+        // B holds the trust pending until its administrator confirms it.
+        assert!(dir.recorded.lock().unwrap().is_empty());
+        assert_eq!(dir.pending.lock().unwrap().len(), 1);
+        let wrong = ConfirmationCode::parse(if est.confirmation.to_string() == "0000-0000" {
+            "0000-0001"
+        } else {
+            "0000-0000"
+        })
+        .unwrap();
+        assert!(confirm(&dir, "a.test", wrong, now()).is_err());
+        assert!(confirm(&dir, "c.test", est.confirmation, now()).is_err());
+        assert!(dir.recorded.lock().unwrap().is_empty());
+        confirm_a(&dir, &est);
+        assert!(dir.pending.lock().unwrap().is_empty());
+        // Confirmed once only.
+        assert!(confirm(&dir, "a.test", est.confirmation, now()).is_err());
 
         // Both sides hold the same secret, and each the other's description.
         assert_eq!(est.partner.realm, "B.TEST");
@@ -1064,10 +1334,9 @@ mod tests {
         )
         .unwrap();
         let response = b.server.establish_trust(&request, &dir).unwrap();
-        assert_eq!(
-            pending.finish(&response).unwrap().direction,
-            TrustDirection::Inbound
-        );
+        let est = pending.finish(&response).unwrap();
+        assert_eq!(est.direction, TrustDirection::Inbound);
+        confirm_a(&dir, &est);
     }
 
     #[test]
@@ -1088,10 +1357,9 @@ mod tests {
         )
         .unwrap();
         let response = b.server.establish_trust(&request, &dir).unwrap();
-        assert_eq!(
-            pending.finish(&response).unwrap().direction,
-            TrustDirection::Both
-        );
+        let est = pending.finish(&response).unwrap();
+        assert_eq!(est.direction, TrustDirection::Both);
+        confirm_a(&dir, &est);
         assert_eq!(dir.recorded.lock().unwrap()[0].2, TrustDirection::Both);
     }
 
@@ -1120,6 +1388,7 @@ mod tests {
             .unwrap();
             let response = b.server.establish_trust(&req, &dir).unwrap();
             let est = pending.finish(&response).unwrap();
+            confirm_a(&dir, &est);
             assert_eq!(est.partner.sid.as_deref(), b_sid);
             assert_eq!(dir.recorded.lock().unwrap()[0].0.sid.as_deref(), a_sid);
             // The partners' stored NetBIOS names travel too.
@@ -1160,6 +1429,7 @@ mod tests {
             .unwrap();
             let response = b.server.establish_trust(&req, &dir).unwrap();
             let est = pending.finish(&response).unwrap();
+            confirm_a(&dir, &est);
             assert_eq!(est.partner.ranges, b_ranges);
             assert_eq!(dir.recorded.lock().unwrap()[0].0.ranges, a_ranges);
         }
@@ -1306,6 +1576,82 @@ mod tests {
         ] {
             assert!(ConfirmationCode::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Run one invitation from B to `a` through to A's `Established`.
+    fn exchange(a: &Realm, b: &Realm, dir: &Trusts) -> Established {
+        let anchor = *b.anchor.public().thumbprint();
+        let inv = Invitation::new("B.TEST", anchor).unwrap();
+        dir.add_trust_invitation(&inv.secret_hash().unwrap(), now() + 3600)
+            .unwrap();
+        let (req, pending) = request(
+            &verified(b, &anchor),
+            &inv,
+            &a.server.as_partner(),
+            &a.server.delegation(),
+            &a.signing,
+            2,
+        )
+        .unwrap();
+        let response = b.server.establish_trust(&req, dir).unwrap();
+        pending.finish(&response).unwrap()
+    }
+
+    #[test]
+    fn pending_trusts_round_trip_and_expire() {
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        let dir = Trusts::default();
+        let est = exchange(&a, &b, &dir);
+        let record = dir.pending.lock().unwrap()[0].clone();
+        let pending = PendingConfirmation::from_record(&record).unwrap();
+        assert_eq!(pending.partner.realm, "A.TEST");
+        assert_eq!(pending.direction, TrustDirection::Outbound);
+        assert_eq!(pending.secret.as_ref(), est.secret.as_ref());
+        assert_eq!(
+            pending.to_record().unwrap().as_ref(),
+            &record[..],
+            "the stored form is stable"
+        );
+        assert!(!format!("{pending:?}").contains(&b64::encode(est.secret.as_ref())));
+        // Past its lifetime it can no longer be confirmed.
+        let late = now() + PENDING_LIFETIME + 1;
+        assert!(confirm(&dir, "a.test", est.confirmation, late).is_err());
+        assert!(dir.recorded.lock().unwrap().is_empty());
+        assert!(dir.pending.lock().unwrap().is_empty(), "and it is removed");
+        for bad in [&b"{}"[..], b"not json", &record[..record.len() - 2]] {
+            assert!(PendingConfirmation::from_record(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_confirmation_never_replaces_another_trust() {
+        let (a, b) = (realm("A.TEST"), realm("B.TEST"));
+        // A trust with a.test that kuipa did not record.
+        let dir = Trusts::default();
+        dir.foreign.lock().unwrap().push("a.test".into());
+        let est = exchange(&a, &b, &dir);
+        assert!(confirm(&dir, "a.test", est.confirmation, now()).is_err());
+        assert!(dir.recorded.lock().unwrap().is_empty());
+        assert_eq!(dir.pending.lock().unwrap().len(), 1, "kept for later");
+
+        // A realm calling itself A.TEST with another anchor, against the
+        // recorded A.TEST: refused.
+        let dir = Trusts::default();
+        confirm_a(&dir, &exchange(&a, &b, &dir));
+        let impostor = realm("A.TEST");
+        let est = exchange(&impostor, &b, &dir);
+        assert!(confirm(&dir, "a.test", est.confirmation, now()).is_err());
+        let recorded = dir.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0.anchors, [*a.anchor.public().thumbprint()]);
+        drop(recorded);
+
+        // The same A renewing its trust: allowed, with the new secret.
+        let est = exchange(&a, &b, &dir);
+        confirm_a(&dir, &est);
+        let recorded = dir.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1, est.secret.as_ref());
     }
 
     #[test]
