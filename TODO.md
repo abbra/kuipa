@@ -59,8 +59,8 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
         `TrustSecretSecret` (the jointly derived secret, conditioned
         on no directory leak), `CrossRealmTicketSource` (an accepted
         ticket implies B's KDC issued it or the secret leaked), and
-        the falsified `Attack_RogueInviteLeaksTrustSecret` (the
-        mis-delivered invitation) and
+        `Attack_RogueInviteLeaksTrustSecret` (the mis-delivered
+        invitation; expected falsified, undecided at -t 400) and
         `Attack_LeakedTrustSecretForgesTickets` (the minted keys).
         The partner refresh is the advertisement fetch the `!Realm`
         lookup abstracts; heads arrive with it, as in the design.
@@ -76,12 +76,15 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
         trust pending (`ipaKUTrustPending`) until its administrator
         confirms it with the 8-digit code A's side prints, derived from
         the exchange and both realms' anchors (`kuipad confirm-trust`,
-        FreeIPA `trust-add --kuipa-confirm`); confirming refuses to
+        FreeIPA `trust-add --kuipa-confirm`, designed, not implemented
+        here); confirming refuses to
         replace a trust kuipa did not record or one with other anchors.
         Lemmas `ConfirmedPartnerIsGenuine`, `ConfirmedAgreesWithA`,
-        `ConfirmedNoOverwrite`, and the rows
-        `Attack_LeakedInvitationConfirmed` (no trace even with B's trust
-        key: the code binds A's anchors) and
+        and the rows
+        `Attack_LeakedInvitationConfirmed` (no trace while B's keys are
+        intact: the code binds A's anchors; re-sealing with B's trust key
+        is not modelled; that a partner keeps its first anchor is the
+        restriction `confirmed_partner_fixed`, not a lemma) and
         `Attack_LeakedInvitationUnconfirmed` (the old behaviour: trace).
   - [x] 2. Signing statements (`DESIGN-sign.md`): the `sign`
         operation's policy check (user, group, host, service), the

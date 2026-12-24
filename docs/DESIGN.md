@@ -3070,15 +3070,17 @@ sequenceDiagram
   matches only if B answered A's request unmodified. `establish-trust`
   prints it; A's administrator passes it to B's, who runs `kuipad
   confirm-trust --domain A --code C` (FreeIPA: `ipa trust-add A --type ipa
-  --kuipa-confirm C`, the step that adds A's ID ranges). The code is not
+  --kuipa-confirm C`, the step that adds A's ID ranges; designed, the
+  FreeIPA side is not implemented yet). The code is not
   secret: it is a check, and needs only an authentic channel (a call
   between the administrators). Confirming removes the exact pending value,
   which one server only can do, then records the trust; a failure puts the
   value back. A realm or domain already trusted is refused unless kuipa
   recorded it and the new description shares an anchor with it (a
   renewal); a trusted domain object kuipa did not record (an AD trust,
-  `trust-add --trust-secret`) is never replaced. An unconfirmed trust
-  leaves A's side unanswered: B's KDC has no keys, so B issues no
+  `trust-add --trust-secret`) is never replaced; a renewal that changes the
+  direction is refused too, and the pending value is kept. An unconfirmed
+  trust leaves B's side unanswered: B's KDC has no keys, so B issues no
   cross-realm tickets to A.
 * **Upkeep.** Every server publishes its configured trusts and the recorded
   ones. Every ten exchange rounds it fetches each recorded partner's

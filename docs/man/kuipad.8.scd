@@ -124,11 +124,13 @@ comes from you, such as a phone call; it need not be secret.
 
 Record the pending trust with _DOMAIN_, the realm that used this realm's
 invitation, once its administrator has passed on _CODE_, the code its
-*establish-trust* printed. A code that does not match confirms nothing:
-the invitation may have been used by someone else. A pending trust
+*establish-trust* printed. A code that does not match confirms nothing;
+check the code and the domain, and if they are right, the invitation may
+have been used by someone else. A pending trust
 expires after 7 days. A realm or domain that is already trusted is
 refused, unless kuipa recorded that trust and the partner keeps one of
-its anchors; delete the old trust first.
+its anchors; a renewal that changes the direction is refused too. Delete
+the old trust first.
 
 ## tang-keygen [--config _FILE_]
 
