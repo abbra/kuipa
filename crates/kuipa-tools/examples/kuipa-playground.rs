@@ -147,14 +147,17 @@ fn run(args: &[String]) -> Result<(), Error> {
     let shared: Arc<dyn Directory + Send + Sync> = directory.clone();
     let trusted_endpoints =
         std::collections::BTreeMap::from([(TRUSTED_SERVER.to_owned(), trusted_url)]);
-    let (established, _) = rt.block_on(kuipad::trust::establish(
+    let (established, recorded) = rt.block_on(kuipad::trust::establish(
         &servers[0],
         &invitation,
         &[TRUSTED_SERVER.to_owned()],
         &trusted_endpoints,
         &*shared,
     ))?;
-    // B.TEST's administrator confirms with the code ipa1 printed.
+    if !recorded {
+        return Err("ipa1 could not record the trust".into());
+    }
+    // B.TEST's administrator confirms with the code ipa1 would print.
     kuipa_enroll::trust::confirm(&*trusted_directory, DOMAIN, established.confirmation, now())?;
     for server in &servers {
         rt.block_on(kuipad::trust::refresh(

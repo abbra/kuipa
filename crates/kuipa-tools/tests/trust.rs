@@ -187,7 +187,20 @@ fn establish_trust(s: &Setup) {
     // B keeps it pending until its administrator confirms it with the
     // code A's side printed.
     assert_eq!(s.dir_b.trusted_realms().unwrap().len(), 0);
+    assert_eq!(s.dir_b.pending_trusts().unwrap().len(), 1);
+    let wrong = kuipa_enroll::trust::ConfirmationCode::parse("00000000").unwrap();
+    if wrong != established.confirmation {
+        assert!(kuipa_enroll::trust::confirm(&*s.dir_b, "a.test", wrong, now()).is_err());
+    }
+    assert!(
+        kuipa_enroll::trust::confirm(&*s.dir_b, "x.test", established.confirmation, now()).is_err()
+    );
+    assert_eq!(s.dir_b.pending_trusts().unwrap().len(), 1, "still pending");
     kuipa_enroll::trust::confirm(&*s.dir_b, "a.test", established.confirmation, now()).unwrap();
+    assert!(
+        kuipa_enroll::trust::confirm(&*s.dir_b, "a.test", established.confirmation, now()).is_err(),
+        "a confirmation is single use"
+    );
     assert_eq!(
         s.dir_b.trusted_realms().unwrap()[0].realm,
         A,
