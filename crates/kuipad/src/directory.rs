@@ -154,6 +154,9 @@ const SIGN_POLICY_ATTR: &str = "ipaKUSignPolicy";
 const INVITATION_ATTR: &str = "ipaKUTrustInvitation";
 /// Trusted realms, JSON (new schema).
 const TRUSTED_ATTR: &str = "ipaKUTrustedRealm";
+/// Trusts accepted and awaiting the administrator's confirmation, JSON with
+/// the trust secret (§17.4): only the daemons may read them.
+const PENDING_ATTR: &str = "ipaKUTrustPending";
 
 fn domain_level_from(entries: &[SearchEntry]) -> Result<u32, DirectoryError> {
     let [entry] = entries else {
@@ -1817,6 +1820,42 @@ impl Directory for LdapDirectory {
         }
         Ok(())
     }
+    fn add_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+        let value = std::str::from_utf8(record)?;
+        self.service_conn()?
+            .modify_s(&self.trusts_dn(), &[Mod::add(PENDING_ATTR, [value])])?;
+        Ok(())
+    }
+
+    fn pending_trusts(&self) -> Result<Vec<SecretBuf>, DirectoryError> {
+        Ok(self
+            .trust_values(PENDING_ATTR)?
+            .into_iter()
+            .map(|v| SecretBuf::new(v.into_bytes()))
+            .collect())
+    }
+
+    fn remove_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+        let value = std::str::from_utf8(record)?;
+        // Deleting the exact value fails for every server but one.
+        self.service_conn()?
+            .modify_s(&self.trusts_dn(), &[Mod::delete(PENDING_ATTR, [value])])
+            .map_err(|_| "the pending trust is already confirmed or gone")?;
+        Ok(())
+    }
+
+    fn has_trusted_domain(&self, domain: &str) -> Result<bool, DirectoryError> {
+        let dn = format!(
+            "cn={},cn=ad,cn=trusts,{}",
+            dn_escape(&domain.to_ascii_lowercase()),
+            self.cfg.basedn
+        );
+        Ok(!self
+            .service_conn()?
+            .search_if_exists(&dn, Scope::Base, "(objectClass=*)", &["cn"])?
+            .is_empty())
+    }
+
     fn check_trust_direction(
         &self,
         domain: &str,
