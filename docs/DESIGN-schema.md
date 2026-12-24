@@ -337,7 +337,18 @@ attributeTypes: (
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
   X-ORIGIN 'IPA v4.13' )
+
+attributeTypes: (
+  2.16.840.1.113730.3.8.32.39
+  NAME 'ipaKUTrustPending'
+  DESC 'Trust awaiting confirmation, JSON with the trust secret, confirmed by deleting the exact value'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  X-ORIGIN 'IPA v4.13' )
 ```
+
+(`.32.33`–`.32.38` are FreeIPA's approval-workflow attributes, defined
+in FreeIPA's `74-kuipa.ldif` only.)
 
 ## 4. objectClasses
 
@@ -406,7 +417,7 @@ objectClasses: (
   NAME 'ipaKUTrust'
   DESC 'kuipa trust invitations and partners'
   SUP top AUXILIARY
-  MAY ( ipaKUTrustInvitation $ ipaKUTrustedRealm )
+  MAY ( ipaKUTrustInvitation $ ipaKUTrustedRealm $ ipaKUTrustPending )
   X-ORIGIN 'IPA v4.13' )
 
 objectClasses: (
@@ -572,7 +583,7 @@ follow from it — the daemon never gets more than its operations need:
 | seals, deposits, releases (§7.6) | the daemon, after accepting the owner's token | the whole `cn=seals,cn=kuipa,cn=etc` subtree |
 | device escrow (`DESIGN-recovery.md` §2) | the daemon | `ipaKUDeviceEscrow` on the user's entry |
 | server escrow key (§7.6.6) | each server's daemon | `ipaKUServerEscrowKey` on **its own** `cn=masters` entry |
-| trusts (§17.4) | the daemon | add/delete exact `ipaKUTrustInvitation` values, `ipaKUTrustedRealm`; add cross-realm `krbtgt` principals and their keys |
+| trusts (§17.4) | the daemon | add/delete exact `ipaKUTrustInvitation` and `ipaKUTrustPending` values, `ipaKUTrustedRealm`; add cross-realm `krbtgt` principals and their keys |
 | realm settings (`recovery`, `vouchers`, `seal-limits`, `sign-policy`) | the daemon reads; the framework writes | daemon: read only; administrators: write |
 | keys operation (§18) | the daemon reads | none — reads `cn=masters` and `ipaConfigString`, both already readable |
 
@@ -706,13 +717,13 @@ aci: (target = "ldap:///cn=$FQDN,cn=masters,cn=ipa,cn=etc,$SUFFIX")
 ```
 
 **Trusts** — invitations are consumed by deleting one exact value, so
-the group gets `write` (add + delete) on the two attributes only, and
+the group gets `write` (add + delete) on the three attributes only, and
 the daemon creates the cross-realm `krbtgt` principals with keys as
 `ipa-getkeytab -P` does:
 
 ```
 aci: (target = "ldap:///cn=trusts,cn=kuipa,cn=etc,$SUFFIX")
-  (targetattr = "ipaKUTrustInvitation || ipaKUTrustedRealm")
+  (targetattr = "ipaKUTrustInvitation || ipaKUTrustedRealm || ipaKUTrustPending")
   (version 3.0; acl "kuipa daemons manage trust invitations and partners";
   allow (write, read, search, compare)
   userdn = "ldap:///$KUIPA_DAEMONS";)
