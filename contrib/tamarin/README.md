@@ -359,22 +359,48 @@ settings a run used are part of its result. The header lists every abstraction.
 ## Trust establishment and signing — `trust.spthy`, `sign.spthy`
 
 `trust.spthy` models trust establishment between realms on its own: the §17.4
-invitation, the request and response exchange, the trust secret both realms derive,
-and the cross-realm tickets. Prove it lemma by lemma with `contrib/ci/proofs.sh`;
-the script gives this theory a longer derivation-check timeout.
+invitation and its direction, the request and response exchange, the trust secret
+both realms derive, B's pending record and its confirmation with the code A's side
+prints, the trust records (A keeps the inverse of B's direction), and the
+cross-realm tickets each direction allows. Prove it lemma by lemma with
+`contrib/ci/proofs.sh`; the script gives this theory a longer derivation-check
+timeout.
 
-Proved: agreement, responder authentication, and trust-secret secrecy. The attacks
-§17.4 "Limits" predicts are reproduced: `Attack_RogueInviteLeaksTrustSecret` and
-`Attack_LeakedTrustSecretForgesTickets` are refuted, so the traces the design warns
-about do exist.
+Proved (2026-12-24; all 18 lemmas give their intended verdict, and 12 of the 13 universal lemmas have reachable antecedents; `probe_ConfirmedNoOverwrite` stays open, since two distinct confirmations need two complete exchanges in one trace): B accepts
+only an invitation it issued, in the direction it issued it, and only once; A
+records a trust with an uncorrupted B only after B accepted it with the same
+secret and direction; the secret stays secret unless B is corrupt or a directory
+leaks it; a ticket a host of A accepts came from B's KDC, a leaked secret or a
+corrupt B; and a host of B accepts A's principals only through a two-way
+invitation. The confirmation lemmas: B confirms only a trust A's own request
+made, whether or not the invitation or the code leaked
+(`ConfirmedPartnerIsGenuine`), A finished the same exchange with the same secret
+and direction (`ConfirmedAgreesWithA`), and a partner name keeps its first anchor
+(`ConfirmedNoOverwrite`). The attacks §17.4 "Limits" predicts are reproduced:
+`Attack_RogueInviteLeaksTrustSecret`, `Attack_LeakedTrustSecretForgesTickets` and
+`Attack_LeakedInvitationWrongPartner` are refuted, and
+`Attack_LeakedInvitationImpersonates` finds its trace.
 
-Responder authentication and the accepted-ticket source used to be stated over
-`!Realm`, `!TrustAdv` and `!TrustEstablishedB` at a point in a trace. None of
-those is an action fact, so both lemmas were vacuous. The rules now record the
-same facts as actions — `RealmRegistered`, `TrustAdvVerified`,
-`TrustEstablishedBRecorded` — at the steps that create or read them, and both
-claims are proved over those actions with the same quantifiers and the same
-witnesses.
+That last row is why the protocol changed. B verifies A's delegation with the
+anchors A's own request carries, and the invitation names no partner, so whoever
+holds the invitation secret gets B to accept any anchor under any realm name.
+Before 2026-12-24 B recorded that at once (the rule `trust_respond_unconfirmed`,
+whose trace `Attack_LeakedInvitationUnconfirmed` finds), and replaced any trust of
+that name. Now B keeps it pending until its administrator enters the code A's
+administrator reads out. The code binds both realms' anchors as each side saw
+them, so with a leaked invitation and a leaked code no trace records an anchor of
+no realm, not even when the attacker holds B's trust key and re-seals A's request
+(`Attack_LeakedInvitationConfirmed`, `…ConfirmedNoKeys`: no trace). An earlier
+draft of the code without the anchors had exactly that trace. The code's 8 digits
+and the pending expiry are not symbolic properties. That the old behaviour also
+overwrote an existing partner needs two complete exchanges in one trace, which
+exhausts 6 GiB; the code shows it directly (`upsert_tdo`, `update_or_add`).
+
+The 2026-12-23 rewrite had already replaced a version that let B check A against
+A's registered anchor, which the code never does, and that predated the direction
+field (2026-12-12). The rules record what lemmas read as actions —
+`RealmRegistered`, `TrustAdvVerified`, `TrustEstablishedBRecorded`,
+`TrustConfirmed` — at the steps that create or read them.
 
 `sign.spthy` models signing statements: the policy check, the signed statement with
 its log leaf, and offline verification of a bundle against the pinned realm.
