@@ -64,6 +64,25 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
         `Attack_LeakedTrustSecretForgesTickets` (the minted keys).
         The partner refresh is the advertisement fetch the `!Realm`
         lookup abstracts; heads arrive with it, as in the design.
+        Rewritten 2026-12-23 for the direction field and for what B
+        actually checks (A's delegation against the anchors A's request
+        carries): `TrustInvitationAuth` now binds the direction, plus
+        `TrustInvitationSingleUse`, `TrustIntendedPartner` (holds while
+        the invitation is secret), `TrustTwoWayTicketNeedsTwoWayInvite`,
+        and the leaked-invitation rows
+        `Attack_LeakedInvitationWrongPartner` (falsified) and
+        `Attack_LeakedInvitationImpersonates` (trace found).
+        Confirmation added 2026-12-24 to close that row: B keeps the
+        trust pending (`ipaKUTrustPending`) until its administrator
+        confirms it with the 8-digit code A's side prints, derived from
+        the exchange and both realms' anchors (`kuipad confirm-trust`,
+        FreeIPA `trust-add --kuipa-confirm`); confirming refuses to
+        replace a trust kuipa did not record or one with other anchors.
+        Lemmas `ConfirmedPartnerIsGenuine`, `ConfirmedAgreesWithA`,
+        `ConfirmedNoOverwrite`, and the rows
+        `Attack_LeakedInvitationConfirmed` (no trace even with B's trust
+        key: the code binds A's anchors) and
+        `Attack_LeakedInvitationUnconfirmed` (the old behaviour: trace).
   - [x] 2. Signing statements (`DESIGN-sign.md`): the `sign`
         operation's policy check (user, group, host, service), the
         signed statement, and offline verification of bundles as of
@@ -350,7 +369,7 @@ design first.
       (written by the daemon, which may delete only entries carrying it),
       `ipaKUVouchers` on a `cn=vouchers,cn=kuipa,cn=etc` entry,
       `ipaKUTrustInvitation`,
-      `ipaKUTrustedRealm`) and
+      `ipaKUTrustedRealm`, `ipaKUTrustPending`) and
       the `cn=trusts,cn=kuipa,cn=etc` entry; ACIs for the daemon's identity
       (including adding hosts and host-group members for vouchers, and
       cross-realm `krbtgt` principals and their keys for trusts, and the
