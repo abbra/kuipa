@@ -2557,7 +2557,8 @@ Commands:
 | `tang-keygen` | create Tang keys (a signing and an exchange key), which turns the Tang service on; print the thumbprint clients pin (§11.5) |
 | `tang-rotate` | retire the Tang keys and create new ones; print the new thumbprint |
 | `tang-thp` | print the current Tang thumbprints |
-| `establish-trust --invitation-file F --server S…` | establish the trust the invitation offers (§17.4) |
+| `establish-trust --invitation-file F --server S…` | establish the trust the invitation offers, print the confirmation code (§17.4) |
+| `confirm-trust --domain D --code C` | record the pending trust with D, confirmed by the code D's side printed (§17.4) |
 
 The daemon reads its keys at start: restart it after `rotate-keys`,
 `rotate-anchor`, `prune-keys`, `add-voucher-key` and the Tang commands. A rotated signing key needs a new
@@ -2610,6 +2611,7 @@ runs on tokio's blocking pool.
 | registration (§7.5) | accept the token with `cb`, caller must be the principal; as the daemon: replace `ipaKUEscrowBinding`, or delete each retired value of `ipaKUEscrowFileBinding` (an absent one is no error) and add the new ones |
 | voucher join | as the daemon, after the voucher verified: search `ipaKUVoucherSpent` for the salt (hosts from before spent records); add the spent record `cn=<hex salt>,cn=vouchers,cn=kuipa,cn=etc` (`ipaKUVoucherSpentRecord`, `ipaKULease` = the voucher's `not_after`; refused if it exists, and removed again only if the join fails with the host certainly absent); add the host entry (as `host-add` lays it out) with the salt; add it as `member` of `cn=<group>,cn=hostgroups,cn=accounts`; `KEYTAB_GET` |
 | trust invitation | as the daemon: add `ipaKUTrustInvitation: <hex SHA-384 of the direction-bound secret> <not after>` to `cn=trusts,cn=kuipa,cn=etc,<suffix>`; using it deletes that exact value, which only one server can do |
+| pending trust | as the daemon: using an invitation adds `ipaKUTrustPending: <JSON: partner, direction, trust secret, code hash, not after>` to the same entry; `confirm-trust` deletes that exact value before recording the trust, and re-adds it if recording fails |
 | record a trust | as the daemon, in the layout FreeIPA and SSSD read (`ipa_trust_kdb.py`): the trusted domain object under `cn=ad,cn=trusts`, with direction and `ipaPartnerTrustType` for the local half, its corresponding cross-realm principals keyed from the trust secret with `KEYTAB_GET`, and the partner JSON in `ipaKUTrustedRealm`. A one-way trust has complementary inbound and outbound halves; a two-way trust has both |
 | servers | as the daemon: the `cn` of the entries under `cn=masters,cn=ipa,cn=etc` |
 | peer sync | accept the sync's token with the daemon's acceptor credential; return the initiator |
@@ -3009,8 +3011,11 @@ sequenceDiagram
     B-->>A: Invitation, out of band
     Note over A: kuipad establish-trust --invitation-file F --server B [--two-way]<br/>(ct, ss) = Encaps(ek_trust)<br/>(dk_e, ek_e) = KeyGen()<br/>T = H("IPTT" ‖ alg ‖ kid ‖ B signer ‖ realm B ‖ realm A ‖ direction ‖ H(ct) ‖ H(ek_e))<br/>k = HKDF(ss, "req" ‖ T)
     A->>B: POST /ipa/ku/trust/{kid}: IPTQ(alg, kid, realm B, realm A, direction, ct, ek_e, GCM_k(secret, A's realm, A's delegation, A's server key, ML-DSA(A's server key, T, "ipa-ku-trust/v1 request"), A's domain level))
-    Note over B: (ct_e, ss_e) = Encaps(ek_e)<br/>T' = H(T ‖ H(ct_e))<br/>k' = HKDF(ss ‖ ss_e, "rsp" ‖ T')<br/>trust secret = HKDF(ss ‖ ss_e, "trust-secret" ‖ T')
+    Note over B: (ct_e, ss_e) = Encaps(ek_e)<br/>T' = H(T ‖ H(ct_e))<br/>k' = HKDF(ss ‖ ss_e, "rsp" ‖ T')<br/>trust secret = HKDF(ss ‖ ss_e, "trust-secret" ‖ T')<br/>code = HKDF(ss ‖ ss_e, "confirm" ‖ T' ‖ A's anchors ‖ B's anchors)<br/>keep pending(A, direction, trust secret, H(code))
     B-->>A: IPTS(ct_e, GCM_k'(B's realm, B's domain level))
+    Note over A: record the trust; print code
+    A-->>B: code, out of band (administrator to administrator)
+    Note over B: kuipad confirm-trust --domain A --code C<br/>record the pending trust
 ```
 
 * **Invitation.** It carries B's realm, an anchor of B, the issuer's
@@ -3053,6 +3058,28 @@ sequenceDiagram
   record trusts leaves it to the administrator: `establish-trust` then
   prints the secret and the `trusts` entry to configure. A answers only if
   B's description includes the invitation's anchor.
+* **Confirmation.** B cannot tell from the request which realm holds the
+  invitation: it verifies A's delegation with anchors A sends. So B keeps
+  the trust pending, as `ipaKUTrustPending` on the trusts entry (the
+  partner, direction, trust secret, SHA-384 of the code and an expiry of 7
+  days; readable by the daemons only), and publishes nothing and creates no
+  keys. Expired values are deleted whenever a trust is accepted or
+  confirmed. Both sides derive an 8-digit confirmation code from both
+  encapsulations, `T'` and both realms' anchors as each side saw them
+  (A's own and B's in its response, B's own and A's in the request), so it
+  matches only if B answered A's request unmodified. `establish-trust`
+  prints it; A's administrator passes it to B's, who runs `kuipad
+  confirm-trust --domain A --code C` (FreeIPA: `ipa trust-add A --type ipa
+  --kuipa-confirm C`, the step that adds A's ID ranges). The code is not
+  secret: it is a check, and needs only an authentic channel (a call
+  between the administrators). Confirming removes the exact pending value,
+  which one server only can do, then records the trust; a failure puts the
+  value back. A realm or domain already trusted is refused unless kuipa
+  recorded it and the new description shares an anchor with it (a
+  renewal); a trusted domain object kuipa did not record (an AD trust,
+  `trust-add --trust-secret`) is never replaced. An unconfirmed trust
+  leaves A's side unanswered: B's KDC has no keys, so B issues no
+  cross-realm tickets to A.
 * **Upkeep.** Every server publishes its configured trusts and the recorded
   ones. Every ten exchange rounds it fetches each recorded partner's
   advertisement, verified with the anchors on record, and records the
@@ -3064,8 +3091,15 @@ sequenceDiagram
 Limits: AD trusts are not covered (AD runs no kuipa); cross-realm PKINIT
 and the cross-realm `krbtgt` keys stay what Kerberos makes them — kuipa
 authenticates the PKINIT chains and protects the trust secret in transit,
-not PKINIT itself. The invitation needs an authentic out-of-band channel,
-like an enrollment string.
+not PKINIT itself. The invitation should travel confidentially, like an
+enrollment string: whoever holds it before A can use it up, and B's side
+then holds a pending trust with that party's anchors
+(`trust.spthy`, `Attack_LeakedInvitationImpersonates`). It cannot be
+confirmed without the code from A's side (`ConfirmedPartnerIsGenuine`,
+also against a holder of B's trust key: the code binds A's anchors). A
+confirmation needs a code that reached B's administrator authentically;
+B's administrator must not confirm a code from anyone but A's
+administrator.
 
 ## 18. Secrets transport: replacing FreeIPA's Custodia
 
@@ -3285,7 +3319,7 @@ daemon's.  The IPA installer writes both sections.
 | `tang-pqc` client and Clevis pin `kuipa` (§10.7), installer, dracut module | implemented, tested as a command and through the pin's names over HTTP; **not yet run under `clevis` itself, with LUKS2, or in an initramfs** |
 | user seals, unified recovery (§7.6): seal model and descriptor, devices (passphrase files, passkey-wrapped files, PKCS#11 tokens), the ticket and passkey factors (classical and ML-DSA passkeys), sessions, offline sessions, unlock counts, registered sealing, shared seals (§7.6.12), release approvals (DESIGN-approvals.md), machine seals for host and service escrow, `kuipa seal` | implemented, tested against a real KDC; **not yet**: attestation for the `hardware-*` levels, PAC delegation info for `ticket.delegation`; the LDAP side **not yet run against FreeIPA** |
 | gssproxy holder (§7.4) | `kuipa-unseal --memfd` implemented; the gssproxy change merged as gssapi/gssproxy#135, **awaiting an upstream release** |
-| FreeIPA integration (schema `ipaKUEscrowBinding`, `ipaKUEscrowFileBinding`, `ipaKUStaged`, `ipaKUVoucherSpent`, `ipaKUTrustInvitation`, `ipaKUTrustedRealm` and the `cn=trusts,cn=kuipa,cn=etc` entry; ACIs letting the daemon add hosts, host-group members and cross-realm `krbtgt` principals and write their keys; framework commands, installers, `ipa-client-install` options) | designed |
+| FreeIPA integration (schema `ipaKUEscrowBinding`, `ipaKUEscrowFileBinding`, `ipaKUStaged`, `ipaKUVoucherSpent`, `ipaKUTrustInvitation`, `ipaKUTrustedRealm`, `ipaKUTrustPending` and the `cn=trusts,cn=kuipa,cn=etc` entry; ACIs letting the daemon add hosts, host-group members and cross-realm `krbtgt` principals and write their keys; framework commands, installers, `ipa-client-install` options) | designed |
 
 ### 19.2 Tests
 
