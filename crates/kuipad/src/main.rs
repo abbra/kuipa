@@ -21,7 +21,12 @@
 //!                                                (default: valid for 7 days)
 //! kuipad establish-trust --invitation-file F|- --server S... [--two-way] [--config FILE]
 //!                                                trust the realm that issued F
-//!                                                (`-`: read it from standard input)
+//!                                                (`-`: read it from standard input);
+//!                                                prints the confirmation code
+//! kuipad confirm-trust --domain D --code C [--config FILE]
+//!                                                record the pending trust with D, which
+//!                                                established a trust from this realm's
+//!                                                invitation and printed C
 //! kuipad add-voucher-key --file JWK [--config FILE]
 //!                                                accept vouchers under a voucher key (§9)
 //! kuipad add-witness-key --file JWK [--config FILE]
@@ -123,7 +128,7 @@ fn parse_args() -> Result<Args, Error> {
                 args.flags.push(arg[2..].to_owned());
             }
             "--join-days" | "--escrow-days" | "--days" | "--invitation-file" | "--server"
-            | "--file" => {
+            | "--file" | "--domain" | "--code" => {
                 let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 args.options.push((arg[2..].to_owned(), value));
             }
@@ -487,6 +492,14 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
         "trusted realm {} (domain {}, servers {:?})",
         p.realm, p.domain, p.servers
     );
+    // The line FreeIPA's trust-add reads; the administrator of the other
+    // realm confirms the trust with it.
+    println!("confirmation code: {}", established.confirmation);
+    eprintln!(
+        "kuipad: {} keeps the trust pending until its administrator confirms it \
+         with this code: ipa trust-add {} --type ipa --kuipa-confirm {}",
+        p.realm, cfg.domain, established.confirmation
+    );
     if !recorded {
         println!(
             "record it with the trust secret: ipa trust-add --type=ipa {} --trust-secret=SECRET{}",
@@ -509,6 +522,24 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
             })
         );
     }
+    Ok(())
+}
+
+/// `confirm-trust`: record the trust a partner established from this realm's
+/// invitation, once its administrator passed on the confirmation code
+/// (§17.4).
+fn confirm_trust(cfg: &Config, args: &Args) -> Result<(), Error> {
+    let domain = args.option("domain").ok_or("--domain is required")?;
+    let code = kuipa_enroll::trust::ConfirmationCode::parse(
+        args.option("code").ok_or("--code is required")?,
+    )?;
+    let directory = LdapDirectory::new(cfg)?;
+    kuipa_enroll::trust::check_domain_level(directory.domain_level()?)?;
+    let partner = kuipa_enroll::trust::confirm(&directory, domain, code, tang_pqc::now())?;
+    println!(
+        "trusted realm {} (domain {}, servers {:?})",
+        partner.realm, partner.domain, partner.servers
+    );
     Ok(())
 }
 
@@ -607,6 +638,7 @@ fn run(args: &Args) -> Result<(), Error> {
         "rotate-keys" => rotate_keys(&store, args),
         "trust-invitation" => trust_invitation(&cfg, &store, args),
         "establish-trust" => establish_trust(&cfg, &store, args),
+        "confirm-trust" => confirm_trust(&cfg, args),
         "prune-keys" => {
             report(&store.prune(args.days("join-days", 14)?, args.days("escrow-days", 400)?)?);
             Ok(())
