@@ -115,6 +115,21 @@ before changing its direction.
 Both IPA realms must have domain level 2 or higher. Peers that do not
 authenticate their domain level cannot establish a trust.
 
+It prints a confirmation code, *NNNN-NNNN*. The inviting realm keeps the
+trust pending, unused, until its administrator confirms it with that
+code (*confirm-trust*). Pass the code on by a channel that shows it
+comes from you, such as a phone call; it need not be secret.
+
+## confirm-trust --domain _DOMAIN_ --code _CODE_ [--config _FILE_]
+
+Record the pending trust with _DOMAIN_, the realm that used this realm's
+invitation, once its administrator has passed on _CODE_, the code its
+*establish-trust* printed. A code that does not match confirms nothing:
+the invitation may have been used by someone else. A pending trust
+expires after 7 days. A realm or domain that is already trusted is
+refused, unless kuipa recorded that trust and the partner keeps one of
+its anchors; delete the old trust first.
+
 ## tang-keygen [--config _FILE_]
 
 Create the post-quantum Tang service's keys; print the thumbprint.
