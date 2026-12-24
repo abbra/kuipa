@@ -20,6 +20,10 @@ kuipad trust-invitation --days 2
 
 # On a server of A, with the invitation in a file:
 kuipad establish-trust --invitation-file invite.txt --server ipa1.b.test
+#   confirmation code: 1234-5678
+
+# On a server of B, with the code A's administrator read out:
+kuipad confirm-trust --domain a.test --code 1234-5678
 ```
 
 `--invitation-file -` reads the invitation from standard input, so it need
@@ -33,9 +37,26 @@ direction does not match its option, and a realm that already has a trust
 with a partner must delete it before changing its direction.
 
 Hand the invitation over through a channel you trust, as you would an
-enrollment string. `establish-trust` verifies B's advertisement against the
-invitation's anchor, proves to B that it is a server of A, and both sides
-derive a shared trust secret that neither chose alone. Each realm then
+enrollment string, and keep it secret until it is used: whoever holds it
+can use it up in A's place. `establish-trust` verifies B's
+advertisement against the invitation's anchor, proves to B that it is a server of A, and both sides
+derive a shared trust secret that neither chose alone.
+
+B cannot tell from the exchange alone that it came from A rather than from
+whoever else got hold of the invitation, so it keeps the trust pending:
+nothing is published and no keys exist on B's side until B's
+administrator confirms it. `establish-trust` prints an 8-digit
+confirmation code that both sides derive from the exchange and both
+realms' anchors. A's administrator passes it to B's administrator, by
+phone or another channel where each knows who they are talking to; it
+need not be kept secret. B's `confirm-trust` records the trust only if
+the code matches. A code that does not match means B answered someone
+else: issue a new invitation. A pending trust expires after 7 days.
+Confirming refuses to replace an existing trust with the same realm or
+domain unless kuipa recorded it and the partner keeps one of its anchors;
+delete the old trust first.
+
+Once confirmed, each realm
 records the other as FreeIPA records a trust (a trusted domain object under
 `cn=ad,cn=trusts`, with the cross-realm `krbtgt` principals below it, keyed
 from that secret), so that FreeIPA and SSSD see it as they would one made by
@@ -152,9 +173,11 @@ realm's servers in `NO_PROXY` when only other realms are behind it.
   makes them.
 * In FreeIPA the commands are `ipa trust-invite` and
   `ipa trust-add DOMAIN --kuipa-invitation --server=SERVER`, which call
-  these two daemon commands. Both one-way and two-way trusts need the ID
-  range of the other realm's users. `ipa trust-add --kuipa-invitation`
-  creates it on the realm that answers, once the issuer has advertised its
-  SID and ranges; the realm that issued the invitation then runs
-  `ipa trust-add DOMAIN --type ipa` once for its own. `ipa trust-del`
-  removes the partner as well as the trusted domain object.
+  these daemon commands and print the confirmation code. Both one-way and
+  two-way trusts need the ID range of the other realm's users.
+  `ipa trust-add --kuipa-invitation` creates it on the realm that answers,
+  once the issuer has advertised its SID and ranges; the realm that issued
+  the invitation then runs `ipa trust-add DOMAIN --type ipa
+  --kuipa-confirm CODE` once, which confirms the trust and creates its
+  own. `ipa trust-del` removes the partner as well as the trusted domain
+  object.
