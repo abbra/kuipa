@@ -1,339 +1,416 @@
 // kuipa -- Tamarin model of trust establishment between IPA realms
-// (docs/DESIGN.md S17.4)
+// (docs/DESIGN.md S17.4; crates/kuipa-enroll/src/trust.rs and
+// EnrollServer::establish_trust in server.rs)
 //
-// Scope: the trust invitation, the trust request/response exchange
-// sealed to B's trust key, the jointly derived trust secret, the
-// cross-realm krbtgt keys and tickets, and the advertisement-side
-// `trusts` publication a host verifies (S17.2-S17.3).
+// Scope: the trust invitation with its direction, the trust request and
+// response sealed to B's trust key, the jointly derived trust secret, B's
+// pending record and its confirmation with the code A's side prints, the
+// trust records on both sides (A records the inverse of B's direction), the
+// cross-realm tickets each direction allows, and the `trusts` publication a
+// host of A verifies (S17.2-S17.3).
 //
-// This is a STANDALONE theory, split from kuipa.spthy like tang-pqc
-// is: realms are identified by their anchor keys (!Realm, created
-// with the trust and signing keys together), with no join-machinery
-// premises -- the whole-theory saturation of the combined model does
-// not terminate in memory.  A realm's anchor vouches for its signing
-// key exactly as a delegation does in the core model;  the
-// advertisement fetch of S17.4's first bullet is the !Realm lookup.
+// This is a STANDALONE theory, split from kuipa.spthy like tang-pqc is:
+// realms are identified by their anchor keys, with no join machinery.
 //
-// Symbolic abstraction (as in kuipa.spthy):
-//   - ML-DSA -> sgn(m, sk) with verification key vk(sk);  the
-//     attacker cannot invert sgn.
-//   - ML-KEM -> kem_ct(ek, s) binds a fresh secret s under
-//     encapsulation key ek = kem_pk(seed);  only kem_dec(kem_sk(seed))
-//     recovers s.  In the rules, decapsulation is fact-driven
-//     (decryption-by-fact) so the proof search terminates.
-//   - HKDF/H -> h(.);  the transcript T is bound by the fact records
-//     rather than spelled out as a hash chain.
-//   - The invitation expiry and the ticket lifetimes are clock
-//     properties, unmodeled (DESIGN S13 "Clock").
+// What the code checks, and therefore what the rules check:
+//   - B stores only H(direction, secret) with an expiry; the invitation names
+//     no partner.  `$A` in `invite` is the realm B's administrator means, known
+//     to the out-of-band channel alone.
+//   - A's delegation is verified with the anchors A's own request carries
+//     (`partner.anchors`), and the signing key it names must have signed T.
+//     B has no other record of A, so whoever holds the invitation secret can
+//     have B accept any anchor under any realm name: `leak_invitation` and
+//     `Attack_LeakedInvitationImpersonates`.
+//   - So B does not record what it accepts: it keeps it pending (PendingB,
+//     `ipaKUTrustPending`) until its administrator confirms it with the code
+//     A's administrator reads out.  Both sides derive the code as
+//     HKDF(ss || ss_e, "confirm" || T' || A's anchors || B's anchors), each
+//     with the anchors it saw: A its own and B's from the response, B its own
+//     and A's from the request (ConfirmationCode::derive).  The channel for
+//     the code is authentic, not confidential (`tell_code`, `leak_code`).
+//   - Confirming refuses a partner name already recorded with another anchor
+//     or another direction (check_replacement, upsert_tdo): restriction
+//     `confirmed_partner_fixed`, with one anchor per realm for "shares an
+//     anchor".
+//   - T binds B's trust key, B's signing key, both realm names, the direction,
+//     ct and ek_e; the response key, the trust secret and the code bind
+//     T' = H(T, ct_e).
+//   - A accepts the response only if it names the invited realm and includes
+//     the invitation's anchor.
+//   - `trust_respond_unconfirmed` is the behaviour before confirmation (to
+//     2026-12-23): B recorded at once, replacing any trust of that name.  Its
+//     `Unconfirmed()` action keeps it out of the confirmed-path lemmas, and
+//     `Attack_LeakedInvitationUnconfirmed` shows what it allowed.
+//
+// Symbolic abstraction:
+//   - ML-KEM encapsulation of a fresh secret -> aenc(ss, ek); ML-DSA ->
+//     sign/verify; HKDF and the transcript hash -> h; AES-GCM -> senc.
+//   - The delegation is one anchor signature over <'claim', realm, svk>
+//     (vouch trees and successions are kuipa.spthy and the peer theories).
+//   - The code is h(...): its 8 digits (guessing it, ~2^-26.6 a try) and the
+//     pending expiry are not symbolic properties and are not modelled.
+//   - The invitation expiry, the domain-level checks (level >= 2 on both
+//     sides), descriptions (SID, NetBIOS name, ID ranges, servers) and the
+//     partner refresh are omitted: clock and directory policy, or data sealed
+//     under keys the lemmas already cover.
+//   - `corrupt` publishes all of a realm's keys; a mis-delivered invitation
+//     is an invitation issued by a corrupt (rogue) realm.
 //
 // Running the model:
-//   tamarin-prover --prove trust.spthy --derivcheck-timeout=120
+//   ./contrib/ci/proofs.sh contrib/tamarin/trust.spthy
 //
-// Results with tamarin-prover 1.12.0 and Maude 3.5.1:
-//   TrustExec, TrustInvitationAuth, TrustResponderAuth,
-//   TrustSecretSecret, CrossRealmTicketSource: verified.
-//   Attack_RogueInviteLeaksTrustSecret,
-//   Attack_LeakedTrustSecretForgesTickets: falsified, the S17.4
-//     "Limits" rows -- a mis-delivered invitation names the
-//     attacker's realm and its responder derives the secret A
-//     derives, and a leaked trust secret mints the cross-realm
-//     krbtgt keys.
+// Run 2026-12-24, Tamarin 1.12.0, Maude 3.5.1, proofs.sh -m 6 -t 400 (the
+// script's 180 s derivation check), one lemma per process.
+// Verified: TrustExec, TrustInvitationAuth, TrustInvitationSingleUse,
+//   TrustIntendedPartner, TrustResponderAuth, TrustSecretSecret,
+//   CrossRealmTicketSource, TrustTwoWayTicketNeedsTwoWayInvite,
+//   ConfirmedPartnerIsGenuine, ConfirmedAgreesWithA, ConfirmedNoOverwrite,
+//   and the exists-trace Attack_LeakedInvitationImpersonates and
+//   Attack_LeakedInvitationUnconfirmed (the traces are found).
+// Falsified, as expected: Attack_RogueInviteLeaksTrustSecret,
+//   Attack_LeakedTrustSecretForgesTickets, Attack_LeakedInvitationWrongPartner,
+//   and the exists-trace Attack_LeakedInvitationConfirmed and
+//   Attack_LeakedInvitationConfirmedNoKeys (no trace).
+// Antecedent probes (contrib/ci/vacuity-probes.py): 12 of the 13 universal
+//   lemmas have reachable antecedents.  probe_ConfirmedNoOverwrite is OPEN
+//   (590 s, 16 GiB): its antecedent with #i = #j is TrustExec's trace, but
+//   two distinct confirmed recordings need two complete exchanges in one
+//   trace, the same search that exhausts memory for the overwrite controls.
+//   No lemma is marked [reuse].  Open: none.
+//
+// History: to 2026-12-07 the theory had no direction, and its responder
+// checked A's delegation against A's registered anchor, which the code never
+// does.  The 2026-12-23 rewrite followed the code and found the leaked
+// invitation registering any anchor; confirmation (2026-12-24) closes it.
 
 theory trust
 begin
 
-functions: sgn/2, vk/1, kem_pk/1, kem_sk/1, kem_ct/2, kem_dec/2, senc/2, sdec/2, h/1
-equations: kem_dec(kem_sk(x), kem_ct(kem_pk(x), s)) = s,
-           sdec(senc(m, k), k) = m
+builtins: asymmetric-encryption, signing, symmetric-encryption, hashing
 
-// ------------------------------------------------------------------
-// Trust establishment (S17.4): realm B invites, a server of realm A
-// answers, and both derive a trust secret neither chose alone, for
-// the cross-realm krbtgt keys.
-//
-//   invitation = <realm B, B's anchor, one-time secret tsec>
-//                 (out of band, like an enrollment string; B stores
-//                  its hash with an expiry -- abstracted as the
-//                  linear ValidInvite, usable once)
-//   request:  (ct, ss) = Encaps(ek_trust);  body under k=HKDF(ss):
-//             <tsec, realm A, A's delegation, A's server key,
-//              ML-DSA(A's server key, T)>;  T binds both realms, ct
-//             and the ephemeral ek_e (modeled by the fact records)
-//   response: (ct_e, ss_e) = Encaps(ek_e);  trust secret =
-//             h(<ss, ss_e, 'trust-secret'>) -- both encapsulations,
-//             so neither side chooses it alone
-//
-// This section is deliberately STANDALONE: realms are identified by
-// their anchor keys (!Realm, created with the trust and signing keys
-// together), with no !Server or !Adv premises -- coupling it to the
-// join machinery made the source saturation explode.  A realm's
-// anchor vouches for its signing key exactly as a delegation does in
-// the core model; the advertisement fetch of S17.4's first bullet is
-// the !Realm lookup.  The protocol has its own domain
-// "ipa-ku-trust/v1", so nothing here is taken for a join -- modeled
-// by distinct fact names.
-// ------------------------------------------------------------------
+restriction Eq:
+  "All x y #i. Eq(x, y) @i ==> x = y"
+
+restriction confirmed_partner_fixed:
+  "All b a1 a2 B A d1 d2 t1 t2 #i #j.
+     TrustConfirmed(b, a1, B, A, d1, t1) @i & TrustConfirmed(b, a2, B, A, d2, t2) @j
+     ==> a1 = a2 & d1 = d2"
+
+// The directions an invitation may carry (TrustDirection::issuer), and the
+// direction A records for each (TrustDirection::inverse).
+rule directions:
+  [ ] --> [ !Dir('outbound'), !Dir('both'),
+            !Inverse('outbound', 'inbound'), !Inverse('both', 'both') ]
 
 rule realm_setup:
-  [ Fr(~ask), Fr(~ssk), Fr(~tseed) ]
-  --[ HonestRealm(vk(~ask)),
-      RealmRegistered($realm, ~ask, vk(~ask), ~ssk, vk(~ssk), ~tseed,
-                      kem_pk(~tseed)) ]->
-  [ !Realm($realm, ~ask, vk(~ask), ~ssk, vk(~ssk), ~tseed,
-           kem_pk(~tseed)) ]
-  // one fact binds a realm to its anchor, the server signing key its
-  // delegation names, and its trust key (ipa_use: "trust")
+  [ Fr(~ask), Fr(~ssk), Fr(~tk) ]
+  --[ RealmRegistered($R, pk(~ask)) ]->
+  [ !Realm($R, ~ask, ~ssk, ~tk),
+    !Adv($R, pk(~ask), pk(~ssk), pk(~tk)),
+    Out(<$R, pk(~ask), pk(~ssk), pk(~tk), sign(<'claim', $R, pk(~ssk)>, ~ask)>) ]
+  // the advertisement A fetches and verifies with the invitation's anchor
 
-rule rogue_realm_setup:
-  [ Fr(~ask), Fr(~ssk), Fr(~tseed) ]
-  --[ RealmRegistered($realm, ~ask, vk(~ask), ~ssk, vk(~ssk), ~tseed,
-                      kem_pk(~tseed)) ]->
-  [ !Realm($realm, ~ask, vk(~ask), ~ssk, vk(~ssk), ~tseed,
-           kem_pk(~tseed)),
-    Out(~ask), Out(~ssk), Out(~tseed) ]
-  // the attacker's realm: all its keys are public, so it can play
-  // responder (it holds tseed) and impersonate its own servers
+// All of a realm's keys stolen, or a realm the attacker runs.
+rule corrupt:
+  [ !Realm(R, ask, ssk, tk) ]
+  --[ Corrupt(pk(ask)) ]->
+  [ Out(<ask, ssk, tk>) ]
 
+// kuipad trust-invitation [--two-way]: B stores H(direction, secret).
 rule trust_invitation:
-  [ !Realm(realmA, askA, avkA, sskA, svkA, tseedA, tekA),
-    !Realm(realmB, askB, avkB, sskB, svkB, tseedB, tekB), Fr(~tsec) ]
-  --[ Invite(avkA, avkB, realmA, realmB, ~tsec) ]->
-  [ ValidInvite(~tsec, avkB, realmA, realmB),
-    AInvite(avkA, avkB, realmA, realmB, ~tsec) ]
-  // B's administrator invites A: the one-time secret reaches A's
-  // administrator out of band (AInvite is that authentic channel;
-  // the rogue variant below is the mis-delivered invitation), and B
-  // stores its hash (ValidInvite, consumed at the response -- the
-  // expiry is a clock property, S13 "Clock")
+  [ !Realm(B, askB, sskB, tkB), !Dir(dir), Fr(~s) ]
+  --[ Invite(pk(askB), $A, dir, ~s) ]->
+  [ ValidInvite(pk(askB), h(<dir, ~s>)),
+    !Oob($A, B, pk(askB), dir, ~s) ]
 
-rule trust_invitation_rogue:
-  [ !Realm(realmA, askA, avkA, sskA, svkA, tseedA, tekA),
-    !Realm(realmR, askR, avkR, sskR, svkR, tseedR, tekR), Fr(~tsec) ]
-  --[ RogueInvite(avkA, avkR, realmA, realmR) ]->
-  [ ValidInvite(~tsec, avkR, realmA, realmR),
-    AInvite(avkA, avkR, realmA, realmR, ~tsec) ]
-  // an invitation naming the attacker's realm: A establishes a trust
-  // with it, the trust-side analogue of a mis-delivered enrollment
-  // string (S17.4 "Limits")
+// The invitation disclosed on its way to A's administrator.
+rule leak_invitation:
+  [ !Oob(A, B, avkB, dir, s) ]
+  --[ LeakInvitation(s) ]->
+  [ Out(<B, avkB, dir, s>) ]
 
+// kuipad establish-trust on a server of A.
 rule trust_request:
-  [ AInvite(avkA, avkB, realmA, realmB, tsec),
-    !Realm(realmA, askA, avkA, sskA, svkA, tseedA, tekA),
-    !Realm(realmB, askB, avkB, sskB, svkB, tseedB, tekB),
-    Fr(~ss), Fr(~eseed) ]
-  --[ TrustReq(avkA, avkB, realmA, realmB, ~ss) ]->
-  [ TAwait(avkA, avkB, realmA, realmB, ~ss, ~eseed),
-    TEncap(realmA, avkA, kem_ct(tekB, ~ss), ~ss, kem_pk(~eseed)),
-    TSealedReq(realmA, avkA, kem_ct(tekB, ~ss), tsec, sskA),
-    Out( <'IPTQ', tekB, realmB, realmA, kem_ct(tekB, ~ss),
-          kem_pk(~eseed),
-          senc(<tsec, realmA, svkA, sgn(<realmB, realmA, svkA>, sskA)>,
-               h(~ss))> ) ]
-  // kuipad establish-trust: the request is sealed under k = HKDF(ss)
-  // (the fresh ss stands for it), carrying the invitation secret,
-  // A's description and A's server-key signature over T.  The linear
-  // TEncap/TSealedReq records are A's own -- the decryption-by-fact
-  // idiom for B's decapsulation and body check
+  let ct = aenc(~ss, ekB)
+      T = h(<ekB, svkB, B, A, dir, ct, pk(~e)>)
+      body = <s, A, pk(askA), pk(sskA), sign(<'claim', A, pk(sskA)>, askA),
+              sign(<'request', T>, sskA)>
+  in
+  [ !Oob(A, B, avkB, dir, s), !Realm(A, askA, sskA, tkA),
+    !Adv(B, avkB, svkB, ekB), Fr(~ss), Fr(~e) ]
+  --[ TrustReq(pk(askA), avkB, A, B, dir, s) ]->
+  [ TAwait(pk(askA), avkB, A, B, dir, ~ss, ~e, T),
+    Out(<ekB, B, A, dir, ct, pk(~e), senc(body, h(<'req', ~ss, T>))>) ]
 
+// POST /ipa/ku/trust/{kid} at B: open the body, check A's delegation against
+// the anchors the body carries and the signature over T, use the invitation
+// up (the stored hash binds the direction) and keep the trust pending with
+// the hash of its code.
 rule trust_respond:
-  [ !Realm(realmB, askB, avkB, sskB, svkB, tseedB, tekB),
-    In( <'IPTQ', tekB, realmB, realmA, ct, ek_e, sealed> ),
-    TEncap(realmA, avkA, ct, ss, ek_e),
-    TSealedReq(realmA, avkA, ct, tsec, sskA),
-    ValidInvite(tsec, avkB, realmA, realmB),
-    !Realm(realmA, askA, avkA, sskA, svkA, tseedA, tekA),
-    Fr(~sse) ]
-  --[ TrustAccept(avkB, avkA, realmB, realmA,
-                  h(<ss, ~sse, 'trust-secret'>)),
-      TrustEstablishedBRecorded(avkA, avkB, realmA, realmB,
-                                h(<ss, ~sse, 'trust-secret'>)) ]->
-  [ !TrustEstablishedB(avkA, avkB, realmA, realmB,
-                        h(<ss, ~sse, 'trust-secret'>)),
-    TrustRsp(realmA, avkA, avkB, ek_e, ~sse, ss,
-             h(<ss, ~sse, 'trust-secret'>)),
-    Out( <'IPTS', kem_ct(ek_e, ~sse),
-          senc(realmB, h(<ss, ~sse, 'rsp'>))> ) ]
-  // B uses up the invitation (ValidInvite consumed), checks A's
-  // description and delegation (the !Realm premise: the body's
-  // signing key belongs to a realm whose anchor vouches for it) and
-  // the signature over T (ss, ek_e and both realms are bound by the
-  // fact records), then answers under ss || ss_e.  B records the
-  // trust on its side (!TrustEstablishedB) and both derive the same
-  // secret from both encapsulations
+  let ct = aenc(ss, pk(tkB))
+      T = h(<pk(tkB), pk(sskB), B, A, dir, ct, ekE>)
+      cte = aenc(~sse, ekE)
+      T2 = h(<T, cte>)
+      ts = h(<'trust-secret', ss, ~sse, T2>)
+  in
+  [ !Realm(B, askB, sskB, tkB),
+    In(<pk(tkB), B, A, dir, ct, ekE,
+        senc(<s, A, avkA, svkA, deleg, sig>, h(<'req', ss, T>))>),
+    ValidInvite(pk(askB), h(<dir, s>)), Fr(~sse) ]
+  --[ Eq(verify(deleg, <'claim', A, svkA>, avkA), true),
+      Eq(verify(sig, <'request', T>, svkA), true),
+      TrustAccept(pk(askB), avkA, B, A, dir, s, ts) ]->
+  [ PendingB(pk(askB), avkA, B, A, dir, ts, h(<'confirm', ss, ~sse, T2, avkA, pk(askB)>)),
+    Out(<cte, senc(<B, pk(askB)>, h(<'rsp', ss, ~sse, T2>))>) ]
 
-// The attacker as the rogue realm's responder: it holds the rogue
-// realm's trust-key seed (rogue_realm_setup Out'd it), so it
-// decapsulates A's request itself, chooses its own ss_e and answers
-// -- and knows the trust secret A derives.  In(tseed) is the
-// attacker's knowledge of the rogue seed; the TEncap/TSealedReq
-// premises are A's own records of the request it sent to this key.
-rule rogue_trust_respond:
-  [ !Realm(realmR, askR, avkR, sskR, svkR, tseedR, tekR), In(tseedR),
-    TEncap(realmA, avkA, ct, ss, ek_e),
-    TSealedReq(realmA, avkA, ct, tsec, sskA),
-    Fr(~sse) ]
-  --[ RogueTrustEstablished(avkR, realmA,
-                            h(<ss, ~sse, 'trust-secret'>)) ]->
-  [ TrustRsp(realmA, avkA, avkR, ek_e, ~sse, ss,
-             h(<ss, ~sse, 'trust-secret'>)),
-    Out( <'IPTS', kem_ct(ek_e, ~sse),
-          senc(realmR, h(<ss, ~sse, 'rsp'>))> ) ]
-  // the attacker skips B's checks (no ValidInvite, no !Realm
-  // premise for the initiator): it is the responder, and every check
-  // it skips is one it would only run against itself.  A's
-  // trust_finish accepts the answer exactly as an honest one -- A
-  // cannot tell who answered;  the secret h(<ss, sse, ...>) is the
-  // attacker's own knowledge from the two ss it chose or decapsulated
+// The behaviour before confirmation: the same checks, recorded at once,
+// replacing any existing trust of that name (upsert_tdo, update_or_add).
+rule trust_respond_unconfirmed:
+  let ct = aenc(ss, pk(tkB))
+      T = h(<pk(tkB), pk(sskB), B, A, dir, ct, ekE>)
+      cte = aenc(~sse, ekE)
+      T2 = h(<T, cte>)
+      ts = h(<'trust-secret', ss, ~sse, T2>)
+  in
+  [ !Realm(B, askB, sskB, tkB),
+    In(<pk(tkB), B, A, dir, ct, ekE,
+        senc(<s, A, avkA, svkA, deleg, sig>, h(<'req', ss, T>))>),
+    ValidInvite(pk(askB), h(<dir, s>)), Fr(~sse) ]
+  --[ Eq(verify(deleg, <'claim', A, svkA>, avkA), true),
+      Eq(verify(sig, <'request', T>, svkA), true),
+      Unconfirmed(),
+      TrustAccept(pk(askB), avkA, B, A, dir, s, ts),
+      TrustRecorded(pk(askB), avkA, B, A, dir),
+      TrustEstablishedBRecorded(avkA, pk(askB), A, B, dir, ts) ]->
+  [ !TrustB(pk(askB), avkA, B, A, dir, ts),
+    Out(<cte, senc(<B, pk(askB)>, h(<'rsp', ss, ~sse, T2>))>) ]
 
+// kuipad confirm-trust (ipa trust-add A --type ipa --kuipa-confirm CODE) on
+// B: the code A's administrator read out must match this pending record.
+rule trust_confirm:
+  [ PendingB(avkB, avkA, B, A, dir, ts, code), AuthCode(avkB, A, code) ]
+  --[ TrustConfirmed(avkB, avkA, B, A, dir, ts),
+      TrustRecorded(avkB, avkA, B, A, dir),
+      TrustEstablishedBRecorded(avkA, avkB, A, B, dir, ts) ]->
+  [ !TrustB(avkB, avkA, B, A, dir, ts) ]
+
+// A opens the response, checks it names the invited realm and anchor, and
+// records the inverse direction.
 rule trust_finish:
-  [ TAwait(avkA, avkB, realmA, realmB, ss, eseed),
-    In( <'IPTS', ct_e, sealed> ),
-    TrustRsp(realmA, avkA, avkB, kem_pk(eseed), sse, ss, ts) ]
-  --[ TrustDone(avkA, avkB, realmA, realmB, ts) ]->
-  [ !TrustEstablished(avkA, avkB, realmA, realmB, ts) ]
-  // A opens the response under ss || ss_e (ss_e decapsulated with
-  // its own ephemeral key -- the TrustRsp fact's kem_pk(eseed) is
-  // the decryption-by-fact record) and records the trust with the
-  // shared secret, from which each side derives the cross-realm
-  // krbtgt keys
+  let cte = aenc(sse, pk(e))
+      T2 = h(<T, cte>)
+      ts = h(<'trust-secret', ss, sse, T2>)
+  in
+  [ TAwait(avkA, avkB, A, B, dir, ss, e, T), !Inverse(dir, inv),
+    In(<cte, senc(<B, avkB>, h(<'rsp', ss, sse, T2>))>) ]
+  --[ TrustDone(avkA, avkB, A, B, dir, ts) ]->
+  [ !TrustA(avkA, avkB, A, B, inv, ts),
+    !CodeA(avkB, A, h(<'confirm', ss, sse, T2, avkA, avkB>)) ]
 
-// A compromised trust secret (leaked from either directory): the
-// thief mints the cross-realm krbtgt keys and forges the tickets
-// they authenticate.  This bounds TrustSecretSecret below.
-rule leak_trust_secret:
-  [ !TrustEstablished(avkA, avkB, realmA, realmB, ts) ]
-  --[ LeakTrustSecret(realmA, realmB, ts) ]->
+// A's administrator reads the code to B's administrator: authentic (who is
+// speaking), not confidential.
+rule tell_code:
+  [ !CodeA(avkB, A, code) ] --[ CodeTold(avkB, A, code) ]-> [ AuthCode(avkB, A, code) ]
+
+rule leak_code:
+  [ !CodeA(avkB, A, code) ] --[ LeakCode(code) ]-> [ Out(code) ]
+
+// A trust secret leaked from either directory.
+rule leak_trust_secret_a:
+  [ !TrustA(avkA, avkB, A, B, inv, ts) ]
+  --[ LeakTrustSecret(A, B, ts) ]->
   [ Out(ts) ]
 
+rule leak_trust_secret_b:
+  [ !TrustB(avkB, avkA, B, A, dir, ts) ]
+  --[ LeakTrustSecret(A, B, ts) ]->
+  [ Out(ts) ]
+
+// With the secret the attacker derives the krbtgt keys and makes a ticket for
+// B's users that A's KDC accepts.
 rule attacker_mint_krbtgt:
-  [ !TrustEstablished(avkA, avkB, realmA, realmB, ts), In(ts) ]
-  --[ AttackerMintedKrbtgt(realmA, realmB, ts) ]->
-  [ XRealmTicket(realmA, realmB, ts),
-    Out( senc(<'ticket', realmB>, h(<ts, 'krbtgt'>)) ) ]
-  // with the trust secret the attacker derives the cross-realm keys
-  // (h(<ts, 'krbtgt'>)) and constructs tickets that verify under
-  // them -- the XRealmTicket fact is such a ticket, indistinguishable
-  // from an honest one at the accepting host
+  [ !TrustA(avkA, avkB, A, B, inv, ts), In(ts) ]
+  --[ AttackerMintedKrbtgt(A, B, ts) ]->
+  [ TicketBToA(A, B, ts),
+    Out(senc(<'ticket', B>, h(<ts, 'krbtgt'>))) ]
 
-// B's KDC issues a cross-realm ticket under the krbtgt keys from the
-// trust secret (the principal and the Kerberos exchange are
-// abstracted: what matters is the key the ticket is sealed under).
+// B's KDC issues tickets for its users to A: both invitation directions are
+// outbound from B.
 rule b_kdc_cross_realm_ticket:
-  [ !TrustEstablishedB(avkA, avkB, realmA, realmB, ts) ]
-  --[ TicketIssued(realmB, realmA) ]->
-  [ XRealmTicket(realmA, realmB, ts),
-    Out( senc(<'ticket', realmB>, h(<ts, 'krbtgt'>)) ) ]
+  [ !TrustB(avkB, avkA, B, A, dir, ts) ]
+  --[ TicketIssued(B, A) ]->
+  [ TicketBToA(A, B, ts),
+    Out(senc(<'ticket', B>, h(<ts, 'krbtgt'>))) ]
 
-// A's servers publish the trust in the advertisement's signed
-// `trusts` member (S17.2), once the trust is established;  a host of
-// A verifies it with A's anchors (S17.3) -- the host-side check is
-// the !TrustAdv premise of a_host_accepts_cross_realm.
+// A's KDC issues tickets for its users to B only where A recorded a two-way
+// trust: for an inbound-only trust A creates no principal for that direction.
+rule a_kdc_cross_realm_ticket:
+  [ !TrustA(avkA, avkB, A, B, 'both', ts) ]
+  --[ TicketIssued(A, B) ]->
+  [ TicketAToB(A, B, ts),
+    Out(senc(<'ticket', A>, h(<ts, 'krbtgt'>))) ]
+
+// A's servers publish the recorded trust in the signed `trusts` member.
 rule publish_trusts:
-  [ !TrustEstablished(avkA, avkB, realmA, realmB, ts) ]
-  --[ TrustsPublished(avkA, avkB, realmA, realmB) ]->
-  [ !TrustAdv(avkA, avkB, realmA, realmB, ts) ]
+  [ !TrustA(avkA, avkB, A, B, inv, ts) ]
+  --[ TrustsPublished(avkA, avkB, A, B) ]->
+  [ !TrustAdv(avkA, avkB, A, B, ts) ]
 
-// A host of A accepts a cross-realm principal of B: the ticket
-// verifies under the krbtgt keys, and the host knows B only through
-// the trust its own realm advertises (S17.3 -- per-realm anchor
-// separation keeps B's anchors from ever vouching for A's servers).
+// A host of A accepts a principal of B through the trust A advertises.
 rule a_host_accepts_cross_realm:
-  [ XRealmTicket(realmA, realmB, ts),
-    !TrustAdv(avkA, avkB, realmA, realmB, ts) ]
-  --[ CrossRealmAccepted(avkA, realmA, realmB, ts),
-      TrustAdvVerified(avkA, avkB, realmA, realmB, ts) ]->
+  [ TicketBToA(A, B, ts), !TrustAdv(avkA, avkB, A, B, ts) ]
+  --[ CrossRealmAccepted(avkA, A, B, ts),
+      TrustAdvVerified(avkA, avkB, A, B, ts) ]->
+  [ ]
+
+// A host of B accepts a principal of A: B's KDC holds the principal for that
+// direction only for a two-way trust.
+rule b_host_accepts_cross_realm:
+  [ TicketAToB(A, B, ts), !TrustB(avkB, avkA, B, A, 'both', ts) ]
+  --[ CrossRealmAcceptedAtB(avkB, B, A, ts) ]->
   [ ]
 
 // ------------------------------------------------------------------
-
-// ------------------------------------------------------------------
-// Trust establishment lemmas (S17.4)
+// Lemmas
 // ------------------------------------------------------------------
 
-// The flow runs end to end: B invites, A's server answers, both
-// sides record the trust and derive the same secret, and a host of A
-// accepts B's cross-realm principal through it.
+// Both ends complete a two-way trust and a host of A accepts a principal of
+// B through it, with no key or invitation leaked.
 lemma TrustExec: exists-trace
-  "Ex avkA realmA realmB ts #i.
-    CrossRealmAccepted(avkA, realmA, realmB, ts) @i"
+  "Ex a b A B s ts #i #j #k #l.
+     TrustAccept(b, a, B, A, 'both', s, ts) @i
+     & TrustDone(a, b, A, B, 'both', ts) @j
+     & TrustConfirmed(b, a, B, A, 'both', ts) @l
+     & CrossRealmAccepted(a, A, B, ts) @k
+     & not(Ex #l. Unconfirmed() @l)
+     & not(Ex x #l. Corrupt(x) @l) & not(Ex x #l. LeakInvitation(x) @l)"
 
-// Agreement: whenever B records a trust with A, an invitation of B
-// naming A's anchor was issued and used up for exactly this pair --
-// a rogue invitation (the attacker's anchor) never produces a trust
-// between two honest realms.  This is B's check chain, symbolic:
-// the request's body was sealed under an ss only A's server's
-// encapsulation (TEncap/TSealedReq) and the invitation's secret
-// matched B's stored hash (ValidInvite).
+// B accepts only an invitation it issued, in the direction it issued it.
 lemma TrustInvitationAuth:
-  "All avkA avkB realmA realmB ts #i.
-    ( TrustAccept(avkB, avkA, realmB, realmA, ts) @i
-      & HonestRealm(avkA) @i & HonestRealm(avkB) @i )
-    ==> Ex tsec #j.
-      ( Invite(avkA, avkB, realmA, realmB, tsec) @j )"
+  "All a b A B d s ts #i. TrustAccept(b, a, B, A, d, s, ts) @i
+     ==> Ex X #j. Invite(b, X, d, s) @j & #j < #i"
 
-// A's side authenticates B: whenever A records a trust with an
-// honest, unstolen B anchor, B's trust key answered the request --
-// only B holds tseed, so only B could decapsulate A's request and
-// produce the response under ss || ss_e.  The rogue responder needs
-// the rogue key's public seed.  Stated over the RealmRegistered
-// action of the registration rules: the !Realm fact alone is
-// observable at no index, and the action carries the same fields.
+// An invitation is used once.
+lemma TrustInvitationSingleUse:
+  "All a1 a2 b1 b2 A1 A2 B1 B2 d1 d2 s t1 t2 #i #j.
+     TrustAccept(b1, a1, B1, A1, d1, s, t1) @i
+     & TrustAccept(b2, a2, B2, A2, d2, s, t2) @j ==> #i = #j"
+
+// B accepts the partner its administrator invited, as long as the invitation
+// stayed secret and B's keys are its own.
+lemma TrustIntendedPartner:
+  "All a b A B d s ts #i. TrustAccept(b, a, B, A, d, s, ts) @i
+     & not(Ex #k. LeakInvitation(s) @k) & not(Ex #k. Corrupt(b) @k)
+     ==> Ex #j. TrustReq(a, b, A, B, d, s) @j & #j < #i"
+
+// A authenticates B: A records a trust with an uncorrupted B only after B
+// accepted it, with the same secret and the same direction.
 lemma TrustResponderAuth:
-  "All avkA avkB realmA realmB ts #i.
-    ( TrustDone(avkA, avkB, realmA, realmB, ts) @i
-      & HonestRealm(avkB) @i )
-    ==> Ex realmB2 askB sskB svkB tseedB tekB #j.
-      ( RealmRegistered(realmB2, askB, avkB, sskB, svkB, tseedB, tekB) @j )"
+  "All a b A B d ts #i. TrustDone(a, b, A, B, d, ts) @i
+     & not(Ex #k. Corrupt(b) @k)
+     ==> Ex s #j. TrustAccept(b, a, B, A, d, s, ts) @j & #j < #i"
 
-// The trust secret is derived from both encapsulations, so neither
-// side chose it alone: with both anchors honest, the attacker never
-// learns it.  It holds the request (ss) and the response (ss_e) to
-// itself, and A's ephemeral key keeps ss_e out of reach even when
-// the whole exchange is recorded.
+// The trust secret stays secret unless B is corrupt or a directory leaks it.
 lemma TrustSecretSecret:
-  "All avkA avkB realmA realmB ts #i #j #k.
-    ( TrustDone(avkA, avkB, realmA, realmB, ts) @i
-      & HonestRealm(avkA) @j & HonestRealm(avkB) @k )
-    & not(Ex #m. LeakTrustSecret(realmA, realmB, ts) @m)
-    ==> not(Ex #l. K(ts) @l)"
+  "All a b A B d ts #i #j. TrustDone(a, b, A, B, d, ts) @i & K(ts) @j
+     ==> (Ex #k. Corrupt(b) @k) | (Ex #k. LeakTrustSecret(A, B, ts) @k)"
 
-// A cross-realm ticket accepted by a host of A authenticates B:
-// either B's KDC issued it (TrustEstablishedB, the honest path), or
-// the trust secret leaked -- there is no third way to the krbtgt
-// keys.  The ticket itself carries no proof of its issuer, which is
-// exactly Kerberos's cross-realm model (S17.4 "Limits"): the trust
-// secret is what the ticket is worth.  Both the advertisement the
-// host verified and B's own record are stated as actions -- the
-// TrustAdvVerified action is written by the same step as
-// CrossRealmAccepted, and TrustEstablishedBRecorded by the step that
-// creates B's record; !TrustAdv/!TrustEstablishedB are observable at
-// no index.
+// A ticket a host of A accepts came from B's KDC, from a leaked secret, or
+// from a corrupt B: no third way to the krbtgt keys.
 lemma CrossRealmTicketSource:
-  "All avkA avkB realmA realmB ts #i.
-    ( CrossRealmAccepted(avkA, realmA, realmB, ts) @i
-      & TrustAdvVerified(avkA, avkB, realmA, realmB, ts) @i
-      & HonestRealm(avkA) @i )
-    ==> ( Ex #j. TrustEstablishedBRecorded(avkA, avkB, realmA, realmB, ts) @j )
-     | ( Ex #j. LeakTrustSecret(realmA, realmB, ts) @j )"
+  "All avkA avkB A B ts #i.
+     CrossRealmAccepted(avkA, A, B, ts) @i
+     & TrustAdvVerified(avkA, avkB, A, B, ts) @i
+     ==> (Ex d #j. TrustEstablishedBRecorded(avkA, avkB, A, B, d, ts) @j)
+       | (Ex #j. LeakTrustSecret(A, B, ts) @j)
+       | (Ex #j. Corrupt(avkB) @j)"
+
+// A host of B accepts principals of A only through a two-way invitation B
+// issued.
+lemma TrustTwoWayTicketNeedsTwoWayInvite:
+  "All avkB B A ts #i. CrossRealmAcceptedAtB(avkB, B, A, ts) @i
+     ==> Ex X s #j. Invite(avkB, X, 'both', s) @j & #j < #i"
 
 // ------------------------------------------------------------------
-// Falsifiable sanity checks, trust rows (expected: falsified).
+// Attack rows (S17.4 "Limits").  Expected: falsified, or for the
+// exists-trace, verified.
 // ------------------------------------------------------------------
 
-// A mis-delivered invitation (naming the attacker's anchor) makes A
-// establish the "trust" with the attacker's realm, and the attacker
-// -- holding the rogue trust key's seed -- derives the secret A
-// derives.  The trust-side analogue of Attack_RoguePinLearnsOtp.
+// A mis-delivered invitation (issued by the attacker's realm): A completes the
+// trust and the attacker knows the secret.
 lemma Attack_RogueInviteLeaksTrustSecret:
-  "All avkA avkB realmA realmR #i.
-    RogueInvite(avkA, avkB, realmA, realmR) @i
-    ==> not(Ex ts #j. RogueTrustEstablished(avkB, realmA, ts) @j)"
+  "All a b A B d ts #i. TrustDone(a, b, A, B, d, ts) @i
+     & (Ex #k. Corrupt(b) @k)
+     ==> not(Ex #j. K(ts) @j)"
 
-// A leaked trust secret lets the attacker mint the cross-realm
-// krbtgt keys and forge a ticket a host of A accepts: bounds
-// TrustSecretSecret and CrossRealmTicketSource from below.
+// A leaked trust secret mints the cross-realm keys.
 lemma Attack_LeakedTrustSecretForgesTickets:
-  "All realmA realmB ts #i.
-    LeakTrustSecret(realmA, realmB, ts) @i
-    ==> not(Ex #j. AttackerMintedKrbtgt(realmA, realmB, ts) @j)"
+  "All A B ts #i. LeakTrustSecret(A, B, ts) @i
+     ==> not(Ex #j. AttackerMintedKrbtgt(A, B, ts) @j)"
+
+// TrustIntendedPartner without its invitation guard.  Expected: falsified.
+lemma Attack_LeakedInvitationWrongPartner:
+  "All a b A B d s ts #i. TrustAccept(b, a, B, A, d, s, ts) @i
+     & not(Ex x #k. Corrupt(x) @k)
+     ==> Ex #j. TrustReq(a, b, A, B, d, s) @j & #j < #i"
+
+// A leaked invitation registers an anchor of no realm under the invited
+// realm's name, with no realm key stolen.  Expected: verified (trace found).
+lemma Attack_LeakedInvitationImpersonates: exists-trace
+  "Ex x b A B d s ts #i #j.
+     TrustAccept(b, x, B, A, d, s, ts) @i & Invite(b, A, d, s) @j
+     & not(Ex y #k. Corrupt(y) @k)
+     & not(Ex R #k. RealmRegistered(R, x) @k)"
+
+// ------------------------------------------------------------------
+// Confirmation
+// ------------------------------------------------------------------
+
+// B confirms only a trust A's own request made: no condition on the
+// invitation staying secret or the code leaking.
+lemma ConfirmedPartnerIsGenuine:
+  "All b a B A d ts #i. TrustConfirmed(b, a, B, A, d, ts) @i
+     & not(Ex #k. Corrupt(a) @k) & not(Ex #k. Corrupt(b) @k)
+     ==> Ex s #j. TrustReq(a, b, A, B, d, s) @j & #j < #i"
+
+// ... and A finished the same exchange, with the same secret and direction.
+lemma ConfirmedAgreesWithA:
+  "All b a B A d ts #i. TrustConfirmed(b, a, B, A, d, ts) @i
+     & not(Ex #k. Corrupt(b) @k)
+     ==> Ex #j. TrustDone(a, b, A, B, d, ts) @j & #j < #i"
+
+// On the confirmed path, a partner name keeps its first anchor.
+lemma ConfirmedNoOverwrite:
+  "All b a1 a2 B A d1 d2 #i #j.
+     TrustRecorded(b, a1, B, A, d1) @i & TrustRecorded(b, a2, B, A, d2) @j
+     & not(Ex #k. Unconfirmed() @k)
+     ==> a1 = a2"
+
+// Leaked invitation and leaked code, confirmation in force: no trace records
+// an anchor of no realm.  Expected: falsified (no trace).
+lemma Attack_LeakedInvitationConfirmed: exists-trace
+  "Ex x b A B d #i.
+     TrustRecorded(b, x, B, A, d) @i
+     & not(Ex #k. Unconfirmed() @k) & not(Ex #k. Corrupt(b) @k)
+     & not(Ex R #k. RealmRegistered(R, x) @k)"
+
+// Control, the behaviour before confirmation: the same leaked invitation
+// records the attacker's anchor.  Expected: verified (trace found).  (That
+// it also replaced an existing partner's anchor needs two full exchanges in
+// one trace and exhausts 6 GiB; the code shows it: upsert_tdo,
+// cross_realm_principal and update_or_add replaced the TDO, keys and JSON.)
+lemma Attack_LeakedInvitationUnconfirmed: exists-trace
+  "Ex x b A B d #i.
+     TrustRecorded(b, x, B, A, d) @i
+     & not(Ex y #k. Corrupt(y) @k)
+     & not(Ex R #k. RealmRegistered(R, x) @k)"
+
+// Attack_LeakedInvitationConfirmed also with no realm key stolen, so not
+// even B's trust key.  Expected: falsified (no trace).
+lemma Attack_LeakedInvitationConfirmedNoKeys: exists-trace
+  "Ex x b A B d #i.
+     TrustRecorded(b, x, B, A, d) @i
+     & not(Ex #k. Unconfirmed() @k)
+     & not(Ex y #k. Corrupt(y) @k)
+     & not(Ex R #k. RealmRegistered(R, x) @k)"
 end
