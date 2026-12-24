@@ -64,19 +64,26 @@
 // Verified: TrustExec, TrustInvitationAuth, TrustInvitationSingleUse,
 //   TrustIntendedPartner, TrustResponderAuth, TrustSecretSecret,
 //   CrossRealmTicketSource, TrustTwoWayTicketNeedsTwoWayInvite,
-//   ConfirmedPartnerIsGenuine, ConfirmedAgreesWithA, ConfirmedNoOverwrite,
+//   ConfirmedPartnerIsGenuine, ConfirmedAgreesWithA,
 //   and the exists-trace Attack_LeakedInvitationImpersonates and
 //   Attack_LeakedInvitationUnconfirmed (the traces are found).
-// Falsified, as expected: Attack_RogueInviteLeaksTrustSecret,
-//   Attack_LeakedTrustSecretForgesTickets, Attack_LeakedInvitationWrongPartner,
+// Falsified, as expected: Attack_LeakedTrustSecretForgesTickets,
+//   Attack_LeakedInvitationWrongPartner,
 //   and the exists-trace Attack_LeakedInvitationConfirmed and
-//   Attack_LeakedInvitationConfirmedNoKeys (no trace).
-// Antecedent probes (contrib/ci/vacuity-probes.py): 12 of the 13 universal
-//   lemmas have reachable antecedents.  probe_ConfirmedNoOverwrite is OPEN
-//   (590 s, 16 GiB): its antecedent with #i = #j is TrustExec's trace, but
-//   two distinct confirmed recordings need two complete exchanges in one
-//   trace, the same search that exhausts memory for the overwrite controls.
-//   No lemma is marked [reuse].  Open: none.
+//   Attack_LeakedInvitationConfirmedNoKeys (no trace).  These two exclude
+//   Corrupt(b) and model no re-sealing of A's request with B's trust key:
+//   they show that a leaked invitation and code, with B's keys intact,
+//   record no foreign anchor; not what an attacker holding B's trust key can do.
+// Open: Attack_RogueInviteLeaksTrustSecret (expected falsified: a corrupt B
+//   encapsulates ss_e itself; undecided at -t 400, rerun 2026-12-24).
+// Assumption, not a lemma: restriction confirmed_partner_fixed says one
+//   confirming realm's partner name keeps its first anchor and direction.
+//   It models what confirm() enforces (check_replacement refuses a different
+//   anchor set; upsert_tdo refuses a direction change); the overwrite case
+//   itself needs two complete exchanges in one trace, which the prover
+//   cannot search, so it is argued from the code, not proved.
+// Antecedent probes (contrib/ci/vacuity-probes.py): all 12 universal lemmas
+//   have reachable antecedents.  No lemma is marked [reuse].
 //
 // History: to 2026-12-07 the theory had no direction, and its responder
 // checked A's delegation against A's registered anchor, which the code never
@@ -378,13 +385,6 @@ lemma ConfirmedAgreesWithA:
   "All b a B A d ts #i. TrustConfirmed(b, a, B, A, d, ts) @i
      & not(Ex #k. Corrupt(b) @k)
      ==> Ex #j. TrustDone(a, b, A, B, d, ts) @j & #j < #i"
-
-// On the confirmed path, a partner name keeps its first anchor.
-lemma ConfirmedNoOverwrite:
-  "All b a1 a2 B A d1 d2 #i #j.
-     TrustRecorded(b, a1, B, A, d1) @i & TrustRecorded(b, a2, B, A, d2) @j
-     & not(Ex #k. Unconfirmed() @k)
-     ==> a1 = a2"
 
 // Leaked invitation and leaked code, confirmation in force: no trace records
 // an anchor of no realm.  Expected: falsified (no trace).
