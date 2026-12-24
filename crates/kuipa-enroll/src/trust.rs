@@ -15,6 +15,7 @@
 //! (ct_e, ss_e) = Encaps(ek_e)                T' = H(T ‖ H(ct_e))
 //! k' = HKDF(ss ‖ ss_e, "rsp" ‖ T')           trust secret = HKDF(ss ‖ ss_e, "trust-secret" ‖ T')
 //!      ◀── TrustResponse(ct_e, GCM_k'(B's realm, B's domain level)) ──
+//! code = HKDF(ss ‖ ss_e, "confirm" ‖ T' ‖ A's anchors ‖ B's anchors), as 8 digits
 //! ```
 //!
 //! The invitation's secret authorises the request; A's delegation, checked
@@ -399,18 +400,29 @@ impl TrustRequest {
         Ok(body)
     }
 
-    /// Answer with `own` realm's description, and return the trust secret.
+    /// Answer with `own` realm's description, and return the trust secret
+    /// and the confirmation code for the request's `initiator` anchors.
     pub(crate) fn respond(
         &self,
         ss: &[u8],
         t: &[u8],
         domain_level: u32,
         own: &TrustedRealm,
-    ) -> Result<(TrustResponse, SecretBuf)> {
+        initiator: &[Thumbprint],
+    ) -> Result<(TrustResponse, SecretBuf, ConfirmationCode)> {
         // Importing runs the FIPS 203 encapsulation-key check.
         let ephemeral = ExchangeKey::from_bytes(self.alg, &self.ephemeral_key)?;
         let (ct_e, ss_e) = ephemeral.encapsulate()?;
         let (k, secret) = response_keys(self.alg, ss, ss_e.as_ref(), t, &ct_e)?;
+        let code = ConfirmationCode::derive(
+            self.alg,
+            ss,
+            ss_e.as_ref(),
+            t,
+            &ct_e,
+            initiator,
+            &own.anchors,
+        )?;
         let mut w = Writer::new(PAYLOAD_MAGIC);
         put_realm(&mut w, own)?;
         w.fixed(&domain_level.to_be_bytes());
@@ -420,7 +432,7 @@ impl TrustRequest {
                 .into(),
             ciphertext: ct_e.into(),
         };
-        Ok((response, secret))
+        Ok((response, secret, code))
     }
 }
 
@@ -443,11 +455,91 @@ fn response_keys(
     ct_e: &[u8],
 ) -> Result<(SecretBuf, SecretBuf)> {
     let hash = alg.hash();
-    let t2 = primitives::digest(hash, &[t, &primitives::digest(hash, &[ct_e])?])?;
+    let t2 = response_transcript(alg, t, ct_e)?;
     Ok((
         DOMAIN.derive_key(hash, &[ss, ss_e], "rsp", &[&t2])?,
         DOMAIN.derive_key(hash, &[ss, ss_e], "trust-secret", &[&t2])?,
     ))
+}
+
+/// `T' = H(T ‖ H(ct_e))`.
+fn response_transcript(alg: KemAlg, t: &[u8], ct_e: &[u8]) -> Result<Vec<u8>> {
+    let hash = alg.hash();
+    Ok(primitives::digest(
+        hash,
+        &[t, &primitives::digest(hash, &[ct_e])?],
+    )?)
+}
+
+/// The code that confirms a trust on the responding side: 8 decimal digits
+/// that both sides derive, shown as `1234-5678`.
+///
+/// It is not a secret, only a check that the trust B holds pending is the
+/// exchange A finished, with the anchors A has: A's administrator reads it
+/// to B's administrator, who gives it to [`confirm`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmationCode(u32);
+
+const CONFIRM_LABEL: &[u8] = b"ipa-ku-trust/v1 confirmation";
+const CODE_MODULUS: u64 = 100_000_000;
+
+impl ConfirmationCode {
+    /// `HKDF(ss ‖ ss_e, "confirm" ‖ T' ‖ initiator anchors ‖ responder
+    /// anchors)`, reduced to 8 digits.
+    fn derive(
+        alg: KemAlg,
+        ss: &[u8],
+        ss_e: &[u8],
+        t: &[u8],
+        ct_e: &[u8],
+        initiator: &[Thumbprint],
+        responder: &[Thumbprint],
+    ) -> Result<Self> {
+        let t2 = response_transcript(alg, t, ct_e)?;
+        let mut w = Writer::new(*b"IPTC");
+        for anchors in [initiator, responder] {
+            w.list(anchors, |w, a| {
+                w.fixed(a.as_bytes());
+            });
+        }
+        let anchors = w.finish();
+        let key = DOMAIN.derive_key(alg.hash(), &[ss, ss_e], "confirm", &[&t2, &anchors])?;
+        let mut head = [0u8; 8];
+        head.copy_from_slice(&key.as_ref()[..8]);
+        // The bias of reducing 64 bits to 8 digits is below 2^-36.
+        let value = u64::from_be_bytes(head) % CODE_MODULUS;
+        Ok(Self(u32::try_from(value).expect("below 10^8")))
+    }
+
+    /// Parse `12345678`, `1234-5678` or `1234 5678`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] for anything but 8 digits.
+    pub fn parse(text: &str) -> Result<Self> {
+        let digits: String = text.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+        if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Malformed("confirmation code"));
+        }
+        Ok(Self(
+            digits
+                .parse()
+                .map_err(|_| Error::Malformed("confirmation code"))?,
+        ))
+    }
+
+}
+
+impl std::fmt::Display for ConfirmationCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:04}-{:04}", self.0 / 10_000, self.0 % 10_000)
+    }
+}
+
+impl std::fmt::Debug for ConfirmationCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ConfirmationCode({self})")
+    }
 }
 
 /// The answer to a trust request.
@@ -505,6 +597,8 @@ pub struct Established {
     pub direction: TrustDirection,
     /// The shared trust secret (32 bytes).
     pub secret: SecretBuf,
+    /// The code the inviting realm's administrator confirms the trust with.
+    pub confirmation: ConfirmationCode,
 }
 
 /// The trust secret as the text FreeIPA's `trust-add --trust_secret` takes
@@ -612,10 +706,20 @@ impl PendingTrust {
             return Err(Error::Mismatch("trusted realm"));
         }
         partner.validate_for(&self.own.realm, &self.own.anchors)?;
+        let confirmation = ConfirmationCode::derive(
+            self.alg,
+            self.ss.as_ref(),
+            ss_e.as_ref(),
+            &self.t,
+            &response.ciphertext,
+            &self.own.anchors,
+            &partner.anchors,
+        )?;
         Ok(Established {
             partner,
             secret,
             direction: self.direction,
+            confirmation,
         })
     }
 }
@@ -895,8 +999,14 @@ mod tests {
             let t = req
                 .transcript(b.server.keys().signing.public().thumbprint())
                 .unwrap();
-            let (mut response, _) = req
-                .respond(ss.as_ref(), &t, level, &b.server.as_partner())
+            let (mut response, ..) = req
+                .respond(
+                    ss.as_ref(),
+                    &t,
+                    level,
+                    &b.server.as_partner(),
+                    &a.server.as_partner().anchors,
+                )
                 .unwrap();
             if level == 2 {
                 let ss_e = pending.ephemeral.decapsulate(&response.ciphertext).unwrap();
@@ -1174,5 +1284,49 @@ mod tests {
             ),
             Err(Error::WrongRealm)
         ));
+    }
+
+    #[test]
+    fn confirmation_codes_parse_and_print() {
+        let code = ConfirmationCode::parse("1234-5678").unwrap();
+        assert_eq!(code.to_string(), "1234-5678");
+        assert_eq!(ConfirmationCode::parse("12345678").unwrap(), code);
+        assert_eq!(ConfirmationCode::parse(" 1234 5678 ").unwrap(), code);
+        assert_eq!(
+            ConfirmationCode::parse("00000042").unwrap().to_string(),
+            "0000-0042"
+        );
+        for bad in [
+            "",
+            "1234567",
+            "123456789",
+            "1234-567a",
+            "+1234567",
+            "١٢٣٤٥٦٧٨",
+        ] {
+            assert!(ConfirmationCode::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_code_binds_both_realms_anchors() {
+        let (alg, ss, ss_e, t, ct) = (KemAlg::MlKem768, [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 9]);
+        let (a, b, x) = (
+            Thumbprint::from_bytes([5; 32]),
+            Thumbprint::from_bytes([6; 32]),
+            Thumbprint::from_bytes([7; 32]),
+        );
+        let code = |i: &[Thumbprint], r: &[Thumbprint]| {
+            ConfirmationCode::derive(alg, &ss, &ss_e, &t, &ct, i, r).unwrap()
+        };
+        let honest = code(&[a], &[b]);
+        assert_eq!(honest, code(&[a], &[b]));
+        // Another initiator anchor, the same exchange otherwise: the
+        // request re-sealed by someone holding B's trust key.
+        assert_ne!(honest, code(&[x], &[b]));
+        assert_ne!(honest, code(&[a, x], &[b]));
+        assert_ne!(honest, code(&[a], &[b, x]));
+        // The lists stay apart.
+        assert_ne!(code(&[a, b], &[]), code(&[a], &[b]));
     }
 }
