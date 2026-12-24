@@ -1912,6 +1912,10 @@ impl Directory for LdapDirectory {
             unix_time: tang_pqc::now(),
         });
         Self::upsert_tdo(&mut conn, &tdo_dn, &tdo)?;
+        // Recorded before the keys, so that a failure after the TDO exists
+        // leaves a partner a retried confirmation may renew, not a foreign
+        // trust it must refuse.
+        self.update_or_add(&mut conn, partner)?;
         let local_flat = self.local_flat_name(&mut conn)?;
         for p in ipa_trust::trust_principals(
             &self.cfg.realm,
@@ -1926,7 +1930,7 @@ impl Directory for LdapDirectory {
             "trusted domain object and cross-realm keys for {} created",
             partner.realm
         );
-        self.update_or_add(&mut conn, partner)
+        Ok(())
     }
 
     fn update_trust(
