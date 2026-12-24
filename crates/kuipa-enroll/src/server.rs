@@ -749,6 +749,49 @@ pub trait Directory {
         Ok(())
     }
 
+    /// Keep a trust this realm accepted until its administrator confirms it
+    /// (§17.4): `record` is a [`crate::trust::PendingConfirmation`]'s stored
+    /// form, which holds the trust secret.
+    ///
+    /// # Errors
+    ///
+    /// Any failure; by default trusts are not supported.
+    fn add_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+        let _ = record;
+        Err("trusts are not supported by this directory".into())
+    }
+
+    /// The pending trusts' stored forms.
+    ///
+    /// # Errors
+    ///
+    /// Any failure to read them.
+    fn pending_trusts(&self) -> Result<Vec<native_ossl::util::SecretBuf>, DirectoryError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove exactly this pending trust; fails if it is gone, so that only
+    /// one server confirms it.
+    ///
+    /// # Errors
+    ///
+    /// The record is gone, or a directory failure.
+    fn remove_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
+        let _ = record;
+        Err("trusts are not supported by this directory".into())
+    }
+
+    /// Whether a trusted domain object for `domain` exists, whoever recorded
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Any failure to look.
+    fn has_trusted_domain(&self, domain: &str) -> Result<bool, DirectoryError> {
+        let _ = domain;
+        Ok(false)
+    }
+
     /// Record a trust with `partner` and its shared `secret`: create the
     /// cross-realm Kerberos keys (FreeIPA's `trust-add --trust_secret`)
     /// and remember the partner for [`Directory::trusted_realms`].
@@ -3410,8 +3453,9 @@ impl EnrollServer {
 
     /// `POST /ipa/ku/trust/{kid}`: establish a trust with the requesting
     /// realm (§17.4): check the invitation, the requesting server's
-    /// delegation and signature, record the trust with the derived secret,
-    /// and answer with this realm's description.
+    /// delegation and signature, keep the trust pending until this realm's
+    /// administrator confirms it ([`crate::trust::confirm`]), and answer
+    /// with this realm's description.
     ///
     /// # Errors
     ///
@@ -3454,18 +3498,29 @@ impl EnrollServer {
         directory.check_trust_direction(&partner.domain, request.direction())?;
         // Build the response first: it needs nothing from the invitation,
         // so a failure here must not use the invitation up.
-        let (response, secret, _code) = request.respond(
+        let (response, secret, code) = request.respond(
             ss.as_ref(),
             &t,
             domain_level,
             &self.as_partner(),
             &partner.anchors,
         )?;
+        let pending = trust::PendingConfirmation::new(
+            partner,
+            request.direction(),
+            secret,
+            code,
+            now.saturating_add(trust::PENDING_LIFETIME),
+        )?;
+        let record = pending.to_record()?;
+        // Best effort: expired pending trusts still hold their secrets, and
+        // a directory that cannot read them fails below anyway.
+        trust::prune_pending(directory, now).ok();
         directory.consume_trust_invitation(&trust::secret_hash(
             body.secret.as_ref(),
             request.direction(),
         )?)?;
-        directory.record_trust(&partner, secret.as_ref(), request.direction())?;
+        directory.add_pending_trust(record.as_ref())?;
         Ok(response)
     }
 
