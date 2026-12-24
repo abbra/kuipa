@@ -366,7 +366,7 @@ cross-realm tickets each direction allows. Prove it lemma by lemma with
 `contrib/ci/proofs.sh`; the script gives this theory a longer derivation-check
 timeout.
 
-Proved (2026-12-24; all 18 lemmas give their intended verdict, and 12 of the 13 universal lemmas have reachable antecedents; `probe_ConfirmedNoOverwrite` stays open, since two distinct confirmations need two complete exchanges in one trace): B accepts
+Proved (2026-12-24; 16 of the 17 lemmas give their intended verdict, and all 12 universal lemmas have reachable antecedents; `Attack_RogueInviteLeaksTrustSecret` is undecided at `-t 400`): B accepts
 only an invitation it issued, in the direction it issued it, and only once; A
 records a trust with an uncorrupted B only after B accepted it with the same
 secret and direction; the secret stays secret unless B is corrupt or a directory
@@ -375,11 +375,15 @@ corrupt B; and a host of B accepts A's principals only through a two-way
 invitation. The confirmation lemmas: B confirms only a trust A's own request
 made, whether or not the invitation or the code leaked
 (`ConfirmedPartnerIsGenuine`), A finished the same exchange with the same secret
-and direction (`ConfirmedAgreesWithA`), and a partner name keeps its first anchor
-(`ConfirmedNoOverwrite`). The attacks §17.4 "Limits" predicts are reproduced:
-`Attack_RogueInviteLeaksTrustSecret`, `Attack_LeakedTrustSecretForgesTickets` and
+and direction (`ConfirmedAgreesWithA`). That a partner name keeps its first anchor
+is an assumption (the restriction `confirmed_partner_fixed`), argued from
+`check_replacement` and `upsert_tdo`, not proved: it needs two complete exchanges
+in one trace. The attacks §17.4 "Limits" predicts are reproduced:
+`Attack_LeakedTrustSecretForgesTickets` and
 `Attack_LeakedInvitationWrongPartner` are refuted, and
 `Attack_LeakedInvitationImpersonates` finds its trace.
+`Attack_RogueInviteLeaksTrustSecret` (a corrupt B knows the secret) is expected
+to be refuted but is undecided at `-t 400`.
 
 That last row is why the protocol changed. B verifies A's delegation with the
 anchors A's own request carries, and the invitation names no partner, so whoever
@@ -389,8 +393,9 @@ whose trace `Attack_LeakedInvitationUnconfirmed` finds), and replaced any trust 
 that name. Now B keeps it pending until its administrator enters the code A's
 administrator reads out. The code binds both realms' anchors as each side saw
 them, so with a leaked invitation and a leaked code no trace records an anchor of
-no realm, not even when the attacker holds B's trust key and re-seals A's request
-(`Attack_LeakedInvitationConfirmed`, `…ConfirmedNoKeys`: no trace). An earlier
+no realm while B's keys are intact (`Attack_LeakedInvitationConfirmed`,
+`…ConfirmedNoKeys`: no trace). The model has no rule for an attacker who holds
+B's trust key and re-seals A's request; that case is not covered. An earlier
 draft of the code without the anchors had exactly that trace. The code's 8 digits
 and the pending expiry are not symbolic properties. That the old behaviour also
 overwrote an existing partner needs two complete exchanges in one trace, which
