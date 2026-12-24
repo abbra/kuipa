@@ -767,7 +767,7 @@ pub trait Directory {
     ///
     /// Any failure to read them.
     fn pending_trusts(&self) -> Result<Vec<native_ossl::util::SecretBuf>, DirectoryError> {
-        Ok(Vec::new())
+        Err("trusts are not supported by this directory".into())
     }
 
     /// Remove exactly this pending trust; fails if it is gone, so that only
@@ -786,10 +786,10 @@ pub trait Directory {
     ///
     /// # Errors
     ///
-    /// Any failure to look.
+    /// Any failure to look; by default trusts are not supported.
     fn has_trusted_domain(&self, domain: &str) -> Result<bool, DirectoryError> {
         let _ = domain;
-        Ok(false)
+        Err("trusts are not supported by this directory".into())
     }
 
     /// Record a trust with `partner` and its shared `secret`: create the

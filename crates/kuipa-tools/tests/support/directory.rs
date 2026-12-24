@@ -816,6 +816,15 @@ impl Directory for KdcDirectory {
             .collect())
     }
 
+    fn has_trusted_domain(&self, domain: &str) -> Result<bool, DirectoryError> {
+        Ok(self
+            .trusts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.domain.eq_ignore_ascii_case(domain)))
+    }
+
     fn remove_pending_trust(&self, record: &[u8]) -> Result<(), DirectoryError> {
         let mut pending = self.pending_trusts.lock().unwrap();
         let at = pending
