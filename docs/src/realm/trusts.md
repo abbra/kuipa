@@ -179,7 +179,6 @@ realm's servers in `NO_PROXY` when only other realms are behind it.
   `ipa trust-add --kuipa-invitation` creates it on the realm that answers,
   once the issuer has advertised its SID and ranges; the realm that issued
   the invitation then runs `ipa trust-add DOMAIN --type ipa
-  --kuipa-confirm CODE` once (designed; the FreeIPA side is not
-  implemented yet), which confirms the trust and creates its
+  --kuipa-confirm CODE` once, which confirms the trust and creates its
   own. `ipa trust-del` removes the partner as well as the trusted domain
-  object.
+  object, but keeps the ID ranges.
