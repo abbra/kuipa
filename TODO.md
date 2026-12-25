@@ -76,8 +76,7 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
         trust pending (`ipaKUTrustPending`) until its administrator
         confirms it with the 8-digit code A's side prints, derived from
         the exchange and both realms' anchors (`kuipad confirm-trust`,
-        FreeIPA `trust-add --kuipa-confirm`, designed, not implemented
-        here); confirming refuses to
+        FreeIPA `trust-add --kuipa-confirm`); confirming refuses to
         replace a trust kuipa did not record or one with other anchors.
         Lemmas `ConfirmedPartnerIsGenuine`, `ConfirmedAgreesWithA`,
         and the rows
