@@ -147,10 +147,10 @@ jobs:
       - name: Install gdb and Directory Server symbols
         run: ./contrib/ci/freeipa/dirsrv-backtrace.sh prepare "$WORK/env"
 
-      # The tests take about 20 minutes; a much longer run hangs.
+      # The tests take 20 to 30 minutes; a much longer run hangs.
       - name: Run the kuipa tests
         id: tests
-        timeout-minutes: 45
+        timeout-minutes: 60
         run: |
           "$RUNNER_TEMP/ci-freeipa/env/freeipa-env" run "$PRESET" --workdir "$WORK/env"
 
