@@ -62,10 +62,11 @@ what happens on the wire during an enrollment.
 
 ## On real systems
 
-Running kuipa against a real FreeIPA deployment needs pieces that FreeIPA
-does not have yet: the LDAP schema for kuipa's attributes, access controls
-for the daemon, the `ipa-ku/<server>` service principal on each server, and
-installer and `ipa` command support. Until then, deploying it means doing
-those steps by hand, on a test realm only. The realm administrator chapters
-describe what each server needs; the host administrator chapters cover the
-client side, which works the same against the playground and a real realm.
+Running kuipa against a real FreeIPA deployment needs support in FreeIPA:
+the LDAP schema for kuipa's attributes, access controls for the daemon, the
+`ipa-ku/<server>` service principal on each server, and the installers and
+`ipa` commands. A FreeIPA development branch has them, and its server and
+replica installers set kuipa up; no FreeIPA release does. Use it on a test
+realm only. The realm administrator chapters describe what each server
+needs; the host administrator chapters cover the client side, which works
+the same against the playground and a real realm.
