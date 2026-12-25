@@ -1,12 +1,14 @@
 # Test design: a TPM-bound IPA client serving HTTPS with Akamu certificates
 
-The FreeIPA integration job (`contrib/ci/freeipa/`) runs three kuipa suites on
-VMs without a TPM. The TPM factor (`kuipa protect --tpm`, `kuipa prepare
---tpm`) is only unit tested, and `TODO.md` lists "TPM-sealed keytabs through
-gssproxy's loader under SELinux enforcing" as not checked. This test closes
-both gaps with one realistic deployment: a client host whose secrets open only
-on its own TPM, serving a web page over TLS with a certificate from the
-realm's ACME server (Akamu), and accepting Kerberos logins through gssproxy.
+Status: implemented as `test_kuipa_tpm_service.py`. The FreeIPA integration
+job (`contrib/ci/freeipa/`) runs it, and it passes there.
+
+It covers what unit tests cannot: the TPM factor (`kuipa protect --tpm`)
+across reboots, and TPM-sealed keytabs through gssproxy's loader under
+SELinux enforcing. It does so in one realistic deployment: a client host
+whose secrets open only on its own TPM, serving a web page over TLS with a
+certificate from the realm's ACME server (Akamu), and accepting Kerberos
+logins through gssproxy.
 
 ## What it proves
 
@@ -30,8 +32,8 @@ realm's ACME server (Akamu), and accepting Kerberos logins through gssproxy.
 | `client1` | the host under test | `tpm: true`; kuipa, gssproxy 0.9.3, nginx, akamu-client, python3-gssapi, tpm2-tools |
 | `client2` | a second enrolled host | `tpm: true`; the HTTPS and Kerberos client, and the "stolen disk" machine |
 
-Preset: a copy of `kuipa-ipa.yaml` with `master1`, `client1` and `client2`
-(no replica), and `vm.vms` entries named after the hosts:
+Preset: `contrib/ci/freeipa/kuipa-ipa.yaml`, shared with the other suites
+(it also has a replica), with `vm.vms` entries named after the hosts:
 
 ```yaml
 vm:
@@ -48,7 +50,7 @@ has-tpm2` saying `yes`. The test skips, with that reason, if it says
 anything else.
 
 Packages: kuipa from the commit under test (as `upgrade-kuipa.sh` does),
-**gssproxy 0.9.3** from abbra/pqc (the build exists; Fedora ships 0.9.2),
+**gssproxy 0.9.3** from abbra/pqc (the first release with `keytab_loader`),
 and the clients' own `nginx`, `akamu-client`, `python3-gssapi`, `tpm2-tools`.
 
 ## Why the Kerberos check needs a helper
@@ -195,10 +197,9 @@ discarded at `down` anyway).
 - `freeipa-kuipa-integration/ipatests/test_integration/test_kuipa_tpm_service.py`
   with the helper script embedded as a string.
 - `contrib/ci/freeipa/kuipa-ipa.yaml`, the main CI preset: its clients are
-  the two TPM VMs, and the test runs after the three other suites.
+  the two TPM VMs, and `test_kuipa_realm.py` runs the test in one realm with
+  the other suites.
 - `.github/workflows/freeipa.yml` installs `swtpm`, `swtpm-tools` and `ovmf`
   on the runner, and links the firmware to the path ci-freeipa expects
   (`/usr/share/edk2/ovmf/OVMF_CODE.fd`). The RPM upgrade
   (`upgrade-kuipa.sh`) runs before the tests as for the other suites.
-- Until abbra/pqc's ipatests carries the new file, the test is copied to the
-  controller by hand, as `test_kuipa_clevis.py` was.
