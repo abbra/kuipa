@@ -523,5 +523,9 @@ in:
   server's public transparency log (`/ipa/ku/tlog/`), where owners check
   them with `kuipa tlog watch`.
 
-The administration commands belong to the FreeIPA integration and are not
-designed in detail yet.
+The `ipa` commands for this are on the FreeIPA development branch:
+`ipa seal-find`, `seal-show` and `seal-revoke` for seals, and
+`ipa sealconfig-show` and `sealconfig-mod` for the realm limits.
+`sealconfig-mod` cannot change per-group limits or factor combinations yet;
+it keeps what is stored. These commands need the `KUIPA Seal
+Administrators` privilege, which the `admins` group has.
