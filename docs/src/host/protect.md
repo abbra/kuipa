@@ -95,8 +95,7 @@ Services that go through gssproxy (NFS, `mod_auth_gssapi`) can load their
 keytab straight into gssproxy's memory, never onto any filesystem, with
 gssproxy's `keytab_loader`
 ([gssapi/gssproxy#135](https://github.com/gssapi/gssproxy/pull/135),
-merged upstream; not in a release yet, so until it ships gssproxy must be
-built from its main branch):
+in gssproxy 0.9.3 and later):
 
 ```ini
 [service/nfs-server]
@@ -104,6 +103,15 @@ built from its main branch):
   cred_store = keytab:MEMORY:nfs-server
   keytab_loader = /usr/libexec/kuipa-unseal --sealed /etc/nfs.keytab.sealed --memfd
   cred_usage = accept
+```
+
+gssproxy 0.9.3's unit hides devices from the service. For a keytab sealed
+with `--tpm`, let the loader reach the TPM (`systemctl edit gssproxy`, then
+restart it):
+
+```ini
+[Service]
+PrivateDevices=no
 ```
 
 ## What sealing does and does not stop
