@@ -6,7 +6,7 @@ chapter covers each way, from the realm's side; the host's side is in
 
 | the host has | the administrator provides | the realm checks |
 |---|---|---|
-| an enrollment string with an OTP | `ipa host-add --random`, then `kuipad enrollment-string` | the OTP, as FreeIPA does today |
+| an enrollment string with an OTP | `ipa host-add --random`, and `kuipad enrollment-string` where that prints no string | the OTP, as FreeIPA does today |
 | a user's password | nothing: the user has one | the user's right to join hosts (FreeIPA's access controls) |
 | a Kerberos ticket | nothing | the same, for the ticket's principal |
 | a voucher | a voucher key, and an issuer with a quota | the voucher's signature, hostname and expiry; it is single use |
@@ -26,6 +26,11 @@ kuipad enrollment-string --days 1 --head       # ipa-ku2:EXAMPLE.TEST:<anchor>:<
 Append `:<OTP>` and hand the string to whoever enrolls `web1`, through a
 channel you trust: it is what the host authenticates the realm with.
 
+On the FreeIPA development branch `ipa host-add --random` and
+`ipa host-mod --random` print the whole string themselves, OTP included, as
+`Enrollment string`. It is always the `ipa-ku1` form, the only one
+`ipa-client-install` accepts.
+
 The `--head` form also pins the anchor's **vouch head**: a checkpoint of
 the claims every server of the realm was vouched for at issue time. A
 host holding it checks a server's proof against that checkpoint with no
@@ -44,11 +49,11 @@ optimisation, not a stronger pin.
   anchor.
 * **The OTP should also be the host's temporary Kerberos key**, so the
   host authenticates the join with Kerberos and the realm's answer is bound
-  to the realm's keys. Making `ipa host-add --random` set that key is part
-  of the pending FreeIPA integration (the playground does it). Until then,
-  enroll with `kuipa enroll --ldap-otp`, which checks the OTP with an LDAP
-  bind: it works on a stock server, but only the anchor authenticates the
-  server, and the server learns the OTP.
+  to the realm's keys. `ipa host-add --random` does not set that key yet,
+  not even on the FreeIPA development branch (the playground does). Until
+  then, enroll with `kuipa enroll --ldap-otp`, as `ipa-client-install`
+  does. It checks the OTP with an LDAP bind, but only the anchor
+  authenticates the server, and the server learns the OTP.
 
 ## Pinned anchors for images
 
@@ -184,7 +189,8 @@ The host opens the bundle offline and finishes at first contact.
   keytab, so `kuipa enroll --bundle` opens one only with
   `--insecure-signed-only`.
 
-The staged keys expire at the time you choose, enforced by the KDC. The
-`ipa host-add --stage` command that stages a host is part of the
-pending FreeIPA integration; the playground's `pq_offline` helper stages
-with an administrator's ticket the way it will.
+The staged keys expire at the time you choose, enforced by the KDC. FreeIPA
+has no command that stages a host yet: `ipa host-add --stage` is planned,
+while the schema and access controls for it are on the development branch.
+The playground's `pq_offline` helper stages with an administrator's ticket
+the way it will.
