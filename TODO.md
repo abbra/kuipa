@@ -14,15 +14,14 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
 
 ## Verification
 
-- [ ] Run the daemon's `LdapDirectory` against a real FreeIPA server
-      (container or VM): OTP and password binds, the join and `KEYTAB_GET`
-      extended operations, S4U2Self/S4U2Proxy, the escrow and staging
-      attributes, staged-key expiry, replication and failover (§11.4); the
-      anchor exchange between real servers, with peers from `cn=masters`
-      and TLS against the IPA CA (§4.2); voucher joins (host entry, host
-      group, `ipaKUVoucherSpent`); trust invitations and the cross-realm
-      `krbtgt` principals created with `KEYTAB_GET` and a password, and a
-      cross-realm ticket through them (§11.4, §17.4).
+- [ ] Run the rest of the daemon's `LdapDirectory` against a real FreeIPA
+      server. CI (`contrib/ci/freeipa/`) covers OTP and ticket joins,
+      escrow bindings, seals, approvals and trusts. Remaining: voucher
+      joins (host entry, host group, `ipaKUVoucherSpent`) and leases; the
+      staging attributes and staged-key expiry; recovery codes, shards and
+      deposits; passkeys; failover and changes made on two servers at once
+      (§11.4); a check that servers vouch for each other through the
+      anchor exchange (§4.2).
 - [ ] Unlock a LUKS2 volume at boot with the `kuipa` pin from the dracut
       module (§10.7). `clevis luks bind`, `unlock`, refusal and rotation
       are tested in `test_kuipa_clevis.py`. `luks list` and `regen` need
@@ -220,7 +219,7 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
         --passkey`), through the new `kuipa-fido2` libfido2 FFI crate; no
         attestation yet: registered at `any`.  Tested with a software
         authenticator; **not yet run against a real security key** or
-        against FreeIPA's LDAP.
+        with passkeys registered in FreeIPA.
   - [x] Registered sealing (`sealing = registered`).
   - [x] Realm limits per group, and the factor sets a policy must meet
         (§7.6.2).
@@ -235,17 +234,19 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
       §7.6.2): `systemd-creds` as the backend, no PCRs unless
       `--tpm-pcrs`; ci-freeipa's qemu backend has `vm.tpm` for the real
       checks.
-- [ ] TPM-sealed keytabs through gssproxy's loader under SELinux enforcing
+- [x] TPM-sealed keytabs through gssproxy's loader under SELinux enforcing
       (`gssproxy_t` running `systemd-creds` and reaching `/dev/tpmrm0`):
-      not checked.
+      `test_kuipa_tpm_service.py` in the FreeIPA job, with `kuipa.pp` and
+      `PrivateDevices=no` for gssproxy (`docs/DESIGN-ci-tpm-service.md`).
 - [x] Secrets transport (§18): the `keys` operation in `kuipa-enroll`
       (`IPKG`/`IPKR`) and its route in kuipad; handler execution with
       runas and the static namespace policy checked against `cn=masters`
       and the CA role; `kuipa keys fetch`; an audit line per operation;
       a replica-promotion scenario in the playground (web7 enrolls, is
       refused outside `cn=masters`, joins, fetches the promotion set).
-- [ ] Secrets transport, remaining: run the LDAP policy check against a
-      real FreeIPA server (`cn=masters`, the CA role); sealed
+- [ ] Secrets transport, remaining: on a real FreeIPA server, test that
+      hosts outside `cn=masters` and servers without the CA role are
+      refused (a replica's own fetch is tested in CI); sealed
       lightweight-CA artifacts (an `lwca-store` handler, the
       `cn=lwca,cn=kuipa,cn=etc` container) and the Dogtag-side ML-KEM
       import. (The `keys` section is in `contrib/kuipad.json.example`.)
@@ -326,8 +327,10 @@ design first.
   - [x] `kuipa backup key|seal|open|card`, streaming digests for `sign`,
         `sign verify --realm --anchor`; run in the playground session
         (unenrolled host, planted file, wrong purpose, wrong anchor).
-  - [ ] `ipa-backup --kuipa` / `ipa-restore --kuipa` in FreeIPA, and
-        `/var/lib/ipa/ku` in the backed-up files.
+  - [x] `ipa-backup --kuipa` and `ipa-restore` in FreeIPA, on the
+        development branch.
+  - [ ] Run `test_kuipa_backup.py` (restore after reinstalling the master)
+        in CI; it needs a deployment of its own.
 - [x] M-of-N approvals for break-glass releases, recorded in the
       transparency log (`docs/DESIGN-approvals.md`).
 - [x] Short-lived CI runner identities (voucher leases, `ticket.leased`)
@@ -345,47 +348,24 @@ design first.
 
 ## Outside this workspace
 
-- [ ] FreeIPA: adopt the secrets transport (§18) — the design is
-      `doc/designs/kuipa-secrets-transport.md` in the FreeIPA tree.
-      `CustodiaInstance` grows a kuipa branch gated on peer capability
-      (a service entry for kuipad in `cn=masters`); `ipa-pki-retrieve-key`
-      shells out to `kuipa keys fetch`; the LWCA artifact producer; the
-      `cn=lwca,cn=kuipa,cn=etc` container and ACIs; retirement of
-      `ipa-custodia`, the vendored server, the `cn=custodia` tree and
-      `_wait_keys`.
-- [ ] FreeIPA server: schema (`ipaKUEscrowBinding`, `ipaKUEscrowFileBinding`,
-      the `ipaKUSeal` class with `ipaKUSealOwner`, `ipaKUSealName`,
-      `ipaKUSealPolicy`, `ipaKUSealDevice`, `ipaKUSealState`,
-      `ipaKUSealUnlocks`, `ipaKUSealSessionKey`, `ipaKUSealBinding`,
-      `ipaKUSealManager`, `ipaKUSealMember`, `ipaKUSealApprover`
-      (indexed for equality), the `ipaKURelease` class for release
-      requests under a seal (`ipaKUReleaseRequest`,
-      `ipaKUReleaseApproval`, `ipaKUReleaseDenied`, `ipaKUReleaseUses`),
-      `ipaKUDeviceEscrow` on user entries (written by the daemon),
-      `ipaKUSealDepositor` (indexed for equality), the `ipaKUDeposit`
-      class for deposits under a seal (`ipaKUDepositData`), `ipaKURecovery`
-      on a `cn=recovery,cn=kuipa,cn=etc` entry,
-      `ipaKUServerEscrowKey` on
-      `cn=masters` entries,
-      `ipaKUSealLimits`, the `cn=seals,cn=kuipa,cn=etc` container, `ipaKUStaged`, `ipaKUVoucherSpent`, `ipaKULease` on host entries
-      (written by the daemon, which may delete only entries carrying it),
-      `ipaKUVouchers` on a `cn=vouchers,cn=kuipa,cn=etc` entry,
-      `ipaKUTrustInvitation`,
-      `ipaKUTrustedRealm`, `ipaKUTrustPending`) and
-      the `cn=trusts,cn=kuipa,cn=etc` entry; ACIs for the daemon's identity
-      (including adding hosts and host-group members for vouchers, and
-      cross-realm `krbtgt` principals and their keys for trusts, and the
-      escrow attributes on service and user entries as well as hosts, §7.5);
-      framework commands (`kuipa-anchor-show`,
-      `host-add/host-mod --stage`, enrollment strings from `--random`,
-      `--clear-escrow`, also for services and users); `host-disable` and
-      `service-disable` must also set `nsAccountLock`, so a disabled
-      principal is locked out of PKINIT and its sealed keytabs and files
-      stop opening (§7.2); installers and
-      upgrade (`kuipad generate-keys` on every server and replica, the `ipa-ku/<server>`
-      principal, keytab and delegation rule), httpd snippet, SELinux module
-      (`kuipa_unseal_t`). Enrollment strings use the issuing server's
-      anchor and expire (`kuipad enrollment-string --days N`, §4.4);
+"On the branch" below means the FreeIPA development branch; none of it is
+in a FreeIPA release.
+
+- [x] FreeIPA: adopt the secrets transport (§18), on the branch: the
+      installers and `ipa-pki-retrieve-key` use `kuipa keys fetch`, and an
+      upgrade deletes the `cn=custodia` tree.
+- [ ] FreeIPA: the LWCA artifact producer, and the
+      `cn=lwca,cn=kuipa,cn=etc` container and ACIs (§18.3).
+- [x] FreeIPA server, on the branch: the schema and ACIs
+      (`docs/DESIGN-schema.md`), setup in the installers and
+      `ipa-server-upgrade`, enrollment strings from `--random`, `trust-*`,
+      `seal-*`, `sealconfig-*` and `approval-*` commands.
+- [ ] FreeIPA server, remaining: framework commands (`kuipa-anchor-show`,
+      `host-add/host-mod --stage`, `--clear-escrow`, also for services and
+      users); per-group limits and factor sets in `sealconfig-mod`;
+      `host-disable` and `service-disable` must also set `nsAccountLock`,
+      so a disabled principal is locked out of PKINIT and its sealed
+      keytabs and files stop opening (§7.2).
       `kuipa-anchor-show` lists the realm's anchors from the advertisement.
       `host-add --random` also sets the OTP as the host's Kerberos key, with
       `krbPrincipalExpiration` at the string's expiry, so OTP joins get a
@@ -394,15 +374,18 @@ design first.
       extended operation does. A `rotate-anchor` workflow for replicas
       (§4.7): reissue strings and image pins, and check that every host has
       rekeyed within the succession's lifetime.
-- [ ] FreeIPA client: `ipa-client-install --kuipa`, `--bundle`,
-      `--no-kuipa`; for `-p` with external IdP or passkeys: `kuipa realm-info`,
-      temporary `KRB5_CONFIG` and ccache, `kinit -n`, armoured `kinit -T`,
-      `kuipa enroll --use-ccache`; for password users `--principal` (an
-      armoured `kinit` in `kuipa`, §5.3); the units in `contrib/`.
-- [ ] gssproxy: release upstream version with per-service `keytab_loader`
-- [ ] FreeIPA trusts: a `trust-add --type=ipa` front end for
-      `trust-invitation` / `establish-trust`, and the trust objects next to
-      the recorded partners; run
+- [x] FreeIPA client, on the branch: `ipa-client-install` takes an
+      enrollment string as its password, or `-p` through
+      `kuipa realm-info`.
+- [ ] FreeIPA client, remaining: `ipa-client-install --kuipa`, `--bundle`,
+      `--no-kuipa`; `ipa-ku2` strings.
+- [x] gssproxy: per-service `keytab_loader`, in release 0.9.3.
+- [ ] gssproxy: let the loader reach the TPM without a local
+      `PrivateDevices=no`.
+- [x] FreeIPA trusts, on the branch: `trust-invite` and
+      `trust-add --type=ipa` with `--kuipa-invitation` and
+      `--kuipa-confirm`.
+- [ ] FreeIPA trusts, remaining: run
       `kuipa trusted-realms` after enrollment and from a timer; SSSD
       reading `/etc/krb5.conf.d` (Fedora's `krb5.conf` already has
       `includedir`).
