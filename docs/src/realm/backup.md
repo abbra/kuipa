@@ -5,8 +5,8 @@ the KDC master key and, with kuipa, the key directory `/var/lib/ipa/ku`.
 kuipa seals it to a recovery key kept on paper and has the realm sign it,
 so the backup opens after every server is lost, and a file someone plants
 in the backup repository is refused before anything is decrypted.
-FreeIPA's `ipa-backup --kuipa` does this (see its design,
-`doc/designs/kuipa-backup.md`); this page is the kuipa side.
+`ipa-backup --kuipa` on the FreeIPA development branch does this (see its
+design, `doc/designs/kuipa-backup.md`); this page is the kuipa side.
 
 ## Make the key, once
 
