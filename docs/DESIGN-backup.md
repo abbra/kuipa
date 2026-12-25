@@ -30,8 +30,8 @@ every server is gone:
 This document describes how kuipa fixes both. A backup is **sealed to a
 recovery key that lives on paper**, not on any server, and **signed by the
 realm**, so a restore refuses anything the realm did not make. The
-FreeIPA side (`ipa-backup --kuipa`, `ipa-restore`) is described in
-`doc/designs/kuipa-backup.md` in the FreeIPA tree.
+FreeIPA side (`ipa-backup --kuipa`, `ipa-restore`) is on a FreeIPA
+development branch, described in `doc/designs/kuipa-backup.md` there.
 
 ## The idea in two sentences
 
@@ -295,5 +295,7 @@ All of it is implemented.
   host with no enrollment, and the refusals: a planted file, a signature
   for another purpose, and an anchor the realm does not have.
 
-Not yet run on real hosts: an actual `ipa-restore` from a sealed backup
-after destroying a master (see the FreeIPA design).
+On a FreeIPA server, `ipa-backup --kuipa` has sealed and signed a real
+backup. FreeIPA's `test_kuipa_backup.py` restores one after reinstalling
+the master, and refuses a changed one; it needs a deployment of its own,
+so no CI job here runs it, and no result is recorded.
