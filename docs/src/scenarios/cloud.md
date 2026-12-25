@@ -11,9 +11,12 @@ Each use case says how far along it is:
 
 * **available**: implemented and tested in this repository;
 * **needs FreeIPA**: implemented here, but the administrator's side waits
-  for the FreeIPA integration (schema, framework commands; see
+  for a FreeIPA command that does not exist yet (see
   [TODO.md](https://github.com/abbra/kuipa/blob/main/TODO.md));
 * **planned**: designed in [the design](../reference/design.md), not implemented yet.
+
+The LDAP schema and access controls these need are on a FreeIPA development
+branch, in no FreeIPA release.
 
 Throughout, the realm is `EXAMPLE.TEST` with servers `ipa1` and `ipa2`, and
 the instances live in a cloud network that can reach them over HTTPS.
@@ -58,8 +61,7 @@ Qx3l…                                       1798761600
 
 ### Join instances from an autoscaler with vouchers
 
-**available** (the host and voucher tools); **needs FreeIPA** for adding
-the voucher key to a production realm
+**available** (not yet run against a FreeIPA server)
 
 An autoscaling group needs each new instance to join the realm without an
 administrator. A voucher authorizes one hostname, optionally in a host group.
@@ -208,8 +210,7 @@ kuipa protect --keytab /etc/httpd/http.keytab
 can get their keytab straight into gssproxy's memory, never on any
 filesystem, with gssproxy's `keytab_loader`
 ([gssapi/gssproxy#135](https://github.com/gssapi/gssproxy/pull/135),
-merged upstream; not in a release yet, so until it ships gssproxy must be
-built from its main branch):
+in gssproxy 0.9.3 and later):
 
 ```ini
 [service/nfs-server]
@@ -321,9 +322,9 @@ NitroTPM). With the TPM factor (`kuipa protect --tpm`, `kuipa prepare
 --tpm`), a sealed keytab or file opens only
 with both an IPA server and *this instance's* vTPM. A snapshot restored as
 a new instance, even inside your network, gets a different vTPM and cannot
-open it. This closes the gap described under snapshots above. Reading a
-TPM-sealed keytab through gssproxy's loader under SELinux enforcing is not
-checked yet.
+open it. This closes the gap described under snapshots above. gssproxy can
+read a TPM-sealed keytab too, with
+[one unit setting](../host/protect.md#gssproxy).
 
 ### Your own secrets on a cloud development VM
 
@@ -370,11 +371,11 @@ What you get, and what it rests on:
 | you want to | use | status |
 |---|---|---|
 | ship the realm's trust in an image | pinned anchors in `/etc/ipa/ku-anchors` | available |
-| join instances from an autoscaler | vouchers, bound to the instance where possible | available; voucher keys need FreeIPA |
+| join instances from an autoscaler | vouchers, bound to the instance where possible | available, not yet run against a FreeIPA server |
 | join without network access at first boot | staged bundles (mode B for clouds) | needs FreeIPA |
 | keep the host identity out of snapshots | `kuipa protect`, monthly rotation | available |
 | protect service keytabs | `kuipa protect --keytab` | available |
-| keep service keytabs off every filesystem | gssproxy `keytab_loader` | available, needs a gssproxy built from main (PR merged, awaiting release) |
+| keep service keytabs off every filesystem | gssproxy `keytab_loader` | available, needs gssproxy 0.9.3 |
 | deliver application secrets | `kuipa protect --file` | available |
 | encrypt data volumes | Clevis `kuipa` pin against kuipad | available |
 | invalidate a terminated instance | `ipa host-del` in a termination hook | available |
