@@ -3070,8 +3070,7 @@ sequenceDiagram
   matches only if B answered A's request unmodified. `establish-trust`
   prints it; A's administrator passes it to B's, who runs `kuipad
   confirm-trust --domain A --code C` (FreeIPA: `ipa trust-add A --type ipa
-  --kuipa-confirm C`, the step that adds A's ID ranges; designed, the
-  FreeIPA side is not implemented yet). The code is not
+  --kuipa-confirm C`, the step that adds A's ID ranges). The code is not
   secret: it is a check, and needs only an authentic channel (a call
   between the administrators). Confirming removes the exact pending value,
   which one server only can do, then records the trust; a failure puts the
