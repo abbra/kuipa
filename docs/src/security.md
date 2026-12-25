@@ -118,8 +118,9 @@ cryptographically relevant quantum computer (CRQC):
   can be guessed offline once a CRQC breaks the armour's key exchange, as
   for any FreeIPA `kinit`. Random one-time passwords are not guessable
   that way.
-* **Custodia**, which FreeIPA uses to move CA and other secrets between
-  replicas.
+* **Custodia**, which FreeIPA releases use to move CA and other secrets
+  between replicas. On the FreeIPA development branch with kuipa,
+  `kuipa keys fetch` replaces it.
 * **DNSSEC**, which belongs to the DNS infrastructure rather than to
   FreeIPA or kuipa.
 
