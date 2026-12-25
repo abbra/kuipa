@@ -4,11 +4,12 @@ Every IPA server that hosts should be able to enroll through runs `kuipad`,
 socket-activated behind the server's httpd. This chapter sets one server
 up; repeat it on each, and they find each other.
 
-> **Not yet automated.** FreeIPA's installer does not set kuipa up, and
-> the LDAP schema and access controls kuipa needs are not published yet
-> (see [TODO.md](https://github.com/abbra/kuipa/blob/main/TODO.md)). The
-> steps below are what that integration will do. Use them on a test realm
-> only.
+> **Automated on a FreeIPA development branch only.** There
+> `ipa-server-install`, `ipa-replica-install` and `ipa-server-upgrade` do
+> everything in this chapter. No FreeIPA release does (see
+> [TODO.md](https://github.com/abbra/kuipa/blob/main/TODO.md) for what is
+> missing). The steps below show what the installers set up, and how to do
+> it by hand. Use them on a test realm only.
 
 ## What the server needs
 
@@ -31,7 +32,10 @@ flowchart LR
 3. **A key directory**, `/var/lib/ipa/ku`, with the server's anchor and
    keys.
 4. **The LDAP schema and access controls** for kuipa's attributes (escrow
-   bindings, staging, vouchers, trusts, seals). Not published yet.
+   bindings, staging, vouchers, trusts, seals). The development branch
+   ships them as `install/share/schema.d/74-kuipa.ldif` and
+   `install/updates/74-kuipa.update`; a server without them needs both
+   applied first.
 
 ## 1. The service principal and its keytab
 
