@@ -18,11 +18,13 @@ shows how.
 | **research** | needs cryptography that is still being worked out |
 
 "Works" means kuipa does it, tested against a real Kerberos KDC. It
-does not mean a FreeIPA release does it yet. kuipa has not run against
-a real FreeIPA server, and the FreeIPA side (its LDAP schema, access
-controls, `ipa` commands and installer options) is still to be written.
-The open work, use case by use case, is in `TODO.md` at the top of the
-source tree.
+does not mean a FreeIPA release does it yet: the FreeIPA side (its LDAP
+schema, access controls, `ipa` commands and installers) is on a
+development branch. CI runs that branch on FreeIPA servers and covers
+enrollment, protected keytabs and files, seals and approvals, disk
+unlocking and trusted realms. Vouchers, staged hosts and recovery have not
+run against a FreeIPA server yet. The open work is in `TODO.md` at the top
+of the source tree.
 
 ## At a glance
 
@@ -82,7 +84,8 @@ automation that should not hold an admin password.
 instance a single-use **voucher** for one host name: the issuer signs it
 without seeing what it signs, and the server spends it once.
 
-**Status:** works. See [Cloud virtual machines](scenarios/cloud.md).
+**Status:** works; not yet run against a real FreeIPA server. See
+[Cloud virtual machines](scenarios/cloud.md).
 
 ### Prepare hosts that join without a network
 
@@ -93,7 +96,9 @@ an isolated network, a factory, a ship.
 from a sealed, signed bundle with no network access, and checks the
 bundle against its pinned anchors.
 
-**Status:** works. See [Letting hosts join](realm/enrollment.md#staged-hosts-and-bundles).
+**Status:** works; not yet run against a real FreeIPA server, which has no
+command to stage a host yet. See
+[Letting hosts join](realm/enrollment.md#staged-hosts-and-bundles).
 
 ### Rotate host keys automatically
 
@@ -215,13 +220,14 @@ your own realm.
 ### Move secrets between IPA replicas
 
 **Why.** When a new IPA replica is set up, it fetches the CA and
-Directory Manager secrets from an existing one (FreeIPA's Custodia). That
-transport is classical.
+Directory Manager secrets from an existing one. FreeIPA releases use
+Custodia for that, and its transport is classical.
 
 **What kuipa does.** The `keys` operation fetches them sealed with
 ML-KEM, only for a host the realm lists as a replica, and logs each fetch.
 
-**Status:** works; not yet run against a real FreeIPA server. See
+**Status:** works. On the FreeIPA development branch it replaces Custodia,
+and CI installs a replica with it. See
 `kuipa keys fetch` in [Commands](reference/commands.md#kuipa-hosts).
 
 ### Check what the realm vouched for
@@ -283,8 +289,8 @@ can hold the device key.
 tested with a software authenticator, not yet a real security key.
 Checked hardware attestation, so that a policy can demand keys that
 cannot leave the hardware, is planned, and keys register at level `any`
-until then. TPM-sealed keytabs read through gssproxy's loader under
-SELinux enforcing are not checked yet. See
+until then. A FreeIPA integration test reads a TPM-sealed keytab through
+gssproxy's loader under SELinux enforcing, with a software TPM. See
 [Binding to the host's TPM](host/protect.md#binding-to-the-hosts-tpm) and
 [Sealing your own files](user/sealing.md).
 
@@ -351,7 +357,8 @@ people's approval and recorded in the transparency log. Hosts and
 services deposit their LUKS and backup keys into a helpdesk seal the
 same way, and cannot read them back.
 
-**Status:** works. See [Sealing your own files](user/sealing.md#keep-a-recovery-code-in-case-it-was-your-only-device),
+**Status:** works; not yet run against a real FreeIPA server or a real LUKS
+volume. See [Sealing your own files](user/sealing.md#keep-a-recovery-code-in-case-it-was-your-only-device),
 [Protecting keytabs and files](host/protect.md#deposit-recovery-keys-with-the-helpdesk)
 and [recovery](reference/design.md#kuipa-recovery-lost-devices-luks-and-backup-keys).
 
