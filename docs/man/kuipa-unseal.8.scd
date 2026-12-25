@@ -102,8 +102,7 @@ Open the host keytab at boot:
 	kuipa-unseal --all
 
 Serve a service's keytab straight into gssproxy's memory (needs
-gssproxy's keytab_loader, gssapi/gssproxy#135; until it ships in a
-release, gssproxy must be built from its main branch):
+gssproxy 0.9.3 or later, for its keytab_loader):
 
 ```
 # /etc/gssproxy/50-nfs-server.conf
