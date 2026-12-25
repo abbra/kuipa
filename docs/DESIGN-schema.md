@@ -1,22 +1,25 @@
-# LDAP schema for kuipa (proposal)
+# LDAP schema for kuipa
 
-Status: proposal. Nothing here is implemented in FreeIPA yet; the names
-below are the ones the daemon already reads and writes
-(`crates/kuipad/src/directory.rs`), so the schema is written to match
-the code, not the other way round. See `TODO.md` ("FreeIPA server:
-schema …") and §19.1 of `DESIGN.md`.
+Status: implemented on a FreeIPA development branch, in no FreeIPA release:
+the schema in `install/share/schema.d/74-kuipa.ldif`, the containers, ACIs
+and indexes in `install/updates/74-kuipa.update`, and the managed
+permissions in `ipaserver/plugins/`. Those files are what a server gets,
+and this document matches them; what is not implemented yet is marked.
+The names are the ones the daemon reads and writes
+(`crates/kuipad/src/directory.rs`), and for the approval workflow the ones
+FreeIPA uses (`ipaserver/plugins/approval.py`). See §19.1 of `DESIGN.md`.
 
 ## 1. OID allocation
 
-The proposal allocates the following arcs in the Red Hat OID registry:
+The schema uses the following arcs of the Red Hat OID registry:
 
-* attributes: `2.16.840.1.113730.3.8.32.1` ...`.32.32` — kuipa schema
+* attributes: `2.16.840.1.113730.3.8.32.1` ...`.32.39` — kuipa schema
   attributes
-* objectClasses: `2.16.840.1.113730.3.8.33.1` ... `.33.9` — kuipa schema
+* objectClasses: `2.16.840.1.113730.3.8.33.1` ... `.33.11` — kuipa schema
   objectClasses
 
-Before the LDIF is cut, these two arcs must be recorded in the
-registry file itself.
+These two arcs must be recorded in the registry file itself before a
+FreeIPA release ships the schema.
 
 Naming follows the code exactly: `ipaKU` + CamelCase, objectClasses
 `ipaKUSeal`, `ipaKUDeposit`, `ipaKURelease`, all paired with `top`.
@@ -24,8 +27,7 @@ The existing `ipaSeal` / `ipaSealContainer` classes (IPA v4.2, the
 KRA/Custodia vaults) are deliberately not extended: kuipa seals have
 a different layout (flat under `cn=seals,cn=kuipa,cn=etc`, per-device
 ML-KEM escrow, add-only approvals for MMR merge), and reusing the name
-`ipaSeal` would collide. `X-ORIGIN 'IPA v4.13'` (adjust to the release
-that ships it).
+`ipaSeal` would collide. The LDIF says `X-ORIGIN 'IPA v4.14'`.
 
 ## 2. Syntax and matching choices
 
@@ -42,7 +44,9 @@ Two decisions drive everything else:
   (`1.3.6.1.4.1.1466.115.121.1.15`) with `caseExactMatch` (they are
   machine-written, never case-folded; the daemon parses them with
   `split_once(' ')` / `from_json` and compares byte-exactly).
-  `ipaKULease` is an INTEGER (Unix seconds, parsed with `u64::from_str`).
+  `ipaKULease` is an INTEGER (Unix seconds, parsed with `u64::from_str`);
+  `ipaKUVoucherHost` and `ipaKUVoucherRedeemer` are host names and use
+  `caseIgnoreMatch`.
 * **Equality indexing.** The daemon equality-searches: `ipaKUSealOwner`
   (`seals_of`), `ipaKUSealManager`, `ipaKUSealMember`,
   `ipaKUSealDepositor`, `ipaKUSealApprover` (`seals_shared_with`,
@@ -70,7 +74,7 @@ attributeTypes: (
   DESC 'Registered escrow binding hashes of sealed keytabs, H(ct)'
   EQUALITY octetStringMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.40
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.2
@@ -78,7 +82,7 @@ attributeTypes: (
   DESC 'Registered escrow binding hashes of sealed files, H(ct)'
   EQUALITY octetStringMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.40
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.3
@@ -87,7 +91,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.4
@@ -96,7 +100,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.5
@@ -105,7 +109,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.6
@@ -114,7 +118,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.7
@@ -123,7 +127,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.8
@@ -131,7 +135,7 @@ attributeTypes: (
   DESC 'Registered seal device, JSON, one value per device'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.9
@@ -140,7 +144,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.10
@@ -148,7 +152,7 @@ attributeTypes: (
   DESC 'Offline unlock count of one server: "<server fqdn> <count>", one value per server'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.11
@@ -156,7 +160,7 @@ attributeTypes: (
   DESC 'Sealed offline-session key, JSON, one value per epoch'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.12
@@ -164,7 +168,7 @@ attributeTypes: (
   DESC 'Registered binding of a seal file, hex H(ct)'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.13
@@ -172,7 +176,7 @@ attributeTypes: (
   DESC 'Seal manager, kind:name (user, group, host, service principal)'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.14
@@ -180,7 +184,7 @@ attributeTypes: (
   DESC 'Seal member, kind:name (user, group, host, service principal)'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.15
@@ -188,7 +192,7 @@ attributeTypes: (
   DESC 'Seal depositor, kind:name, may deposit without opening'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.16
@@ -196,7 +200,7 @@ attributeTypes: (
   DESC 'Seal release approver, kind:name, drawn from the policy'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.17
@@ -205,7 +209,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.18
@@ -214,7 +218,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.19
@@ -222,7 +226,7 @@ attributeTypes: (
   DESC 'Release approval: "<approver kind:name> <unix time>", add-only'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.20
@@ -231,7 +235,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.21
@@ -239,7 +243,7 @@ attributeTypes: (
   DESC 'Release use count of one server: "<server fqdn> <count>", one value per server'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.22
@@ -247,7 +251,7 @@ attributeTypes: (
   DESC 'Device-key recovery escrow, JSON, one value per device'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.23
@@ -256,7 +260,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.24
@@ -266,16 +270,16 @@ attributeTypes: (
   ORDERING integerOrderingMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.27
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.25
   NAME 'ipaKUVouchers'
-  DESC 'Realm voucher settings, JSON (max_lease, keys: redemption profile per signing-key thumbprint; none means fail closed)'
+  DESC 'Realm voucher settings, JSON (max_lease)'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.26
@@ -284,7 +288,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.27
@@ -293,7 +297,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.28
@@ -302,7 +306,7 @@ attributeTypes: (
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.29
@@ -310,7 +314,7 @@ attributeTypes: (
   DESC 'Trust invitation: "<hex secret hash> <not after unix seconds>", consumed by deleting the exact value'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.30
@@ -318,7 +322,7 @@ attributeTypes: (
   DESC 'Trusted partner realm, JSON, one value per realm'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.31
@@ -327,7 +331,7 @@ attributeTypes: (
   EQUALITY caseIgnoreMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.32
@@ -336,7 +340,61 @@ attributeTypes: (
   EQUALITY caseIgnoreMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
   SINGLE-VALUE
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
+
+attributeTypes: (
+  2.16.840.1.113730.3.8.32.33
+  NAME 'ipaKUApprovalData'
+  DESC 'Workflow data of an approval request, JSON: what was sealed'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA v4.14' )
+
+attributeTypes: (
+  2.16.840.1.113730.3.8.32.34
+  NAME 'ipaKUApprovalSeal'
+  DESC 'kuipa seal, OWNER/NAME, whose approvals gate use of this entry'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA v4.14' )
+
+attributeTypes: (
+  2.16.840.1.113730.3.8.32.35
+  NAME 'ipaKUApprovalKind'
+  DESC 'Workflow of an approval request, e.g. cert-request'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA v4.14' )
+
+attributeTypes: (
+  2.16.840.1.113730.3.8.32.36
+  NAME 'ipaKUApprovalRequester'
+  DESC 'Principal that asked for approval'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA v4.14' )
+
+attributeTypes: (
+  2.16.840.1.113730.3.8.32.37
+  NAME 'ipaKUApprovalRelease'
+  DESC 'ID of the kuipa release request of an approval request'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA v4.14' )
+
+attributeTypes: (
+  2.16.840.1.113730.3.8.32.38
+  NAME 'ipaKUApprovalSealed'
+  DESC 'Base64 of the sealed file that kuipa releases once approved'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA v4.14' )
 
 attributeTypes: (
   2.16.840.1.113730.3.8.32.39
@@ -344,11 +402,15 @@ attributeTypes: (
   DESC 'Trust awaiting confirmation, JSON with the trust secret, confirmed by deleting the exact value'
   EQUALITY caseExactMatch
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 ```
 
-(`.32.33`–`.32.38` are FreeIPA's approval-workflow attributes, defined
-in FreeIPA's `74-kuipa.ldif` only.)
+`.32.33`–`.32.38` belong to FreeIPA's approval workflow (`ipa approval-*`):
+FreeIPA reads and writes them, kuipad does not.
+
+The `ipaKUVouchers` JSON holds more than its `DESC` says: `max_lease`, and
+`keys`, a redemption profile per signing-key thumbprint. A key without a
+profile is refused.
 
 ## 4. objectClasses
 
@@ -367,7 +429,7 @@ objectClasses: (
         ipaKUSealDepositor $ ipaKUSealApprover $ ipaKUSealDevice $
         ipaKUSealState $ ipaKUSealUnlocks $ ipaKUSealSessionKey $
         ipaKUSealBinding $ description )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.2
@@ -375,7 +437,7 @@ objectClasses: (
   DESC 'kuipa seal deposit'
   SUP top STRUCTURAL
   MUST ( cn $ ipaKUDepositData )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.3
@@ -384,7 +446,7 @@ objectClasses: (
   SUP top STRUCTURAL
   MUST ( cn $ ipaKUReleaseRequest )
   MAY ( ipaKUReleaseApproval $ ipaKUReleaseDenied $ ipaKUReleaseUses )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.4
@@ -393,7 +455,7 @@ objectClasses: (
   SUP top AUXILIARY
   MAY ( ipaKUEscrowBinding $ ipaKUEscrowFileBinding $ ipaKUStaged $
         ipaKUVoucherSpent $ ipaKULease $ ipaKUDeviceEscrow )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.5
@@ -401,7 +463,7 @@ objectClasses: (
   DESC 'kuipa seal container'
   SUP top STRUCTURAL
   MUST ( cn )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.6
@@ -410,7 +472,7 @@ objectClasses: (
   SUP top AUXILIARY
   MAY ( ipaKURecovery $ ipaKUVouchers $ ipaKUSealLimits $
         ipaKUSignPolicy )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.7
@@ -418,7 +480,7 @@ objectClasses: (
   DESC 'kuipa trust invitations and partners'
   SUP top AUXILIARY
   MAY ( ipaKUTrustInvitation $ ipaKUTrustedRealm $ ipaKUTrustPending )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.8
@@ -426,7 +488,7 @@ objectClasses: (
   DESC 'kuipa server escrow key on a master entry'
   SUP top AUXILIARY
   MAY ( ipaKUServerEscrowKey )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
 
 objectClasses: (
   2.16.840.1.113730.3.8.33.9
@@ -435,7 +497,25 @@ objectClasses: (
   SUP top STRUCTURAL
   MUST ( cn )
   MAY ( ipaKUVoucherSpent $ ipaKUVoucherHost $ ipaKUVoucherRedeemer $ ipaKULease )
-  X-ORIGIN 'IPA v4.13' )
+  X-ORIGIN 'IPA v4.14' )
+
+objectClasses: (
+  2.16.840.1.113730.3.8.33.10
+  NAME 'ipaKUApprovalRequest'
+  DESC 'request waiting for approval by a kuipa seal; for any workflow'
+  SUP top STRUCTURAL
+  MUST ( cn $ ipaKUApprovalKind $ ipaKUApprovalRequester $
+         ipaKUApprovalSeal $ ipaKUApprovalRelease $
+         ipaKUApprovalSealed $ ipaKUApprovalData )
+  X-ORIGIN 'IPA v4.14' )
+
+objectClasses: (
+  2.16.840.1.113730.3.8.33.11
+  NAME 'ipaKUApprovalGated'
+  DESC 'entry whose use needs approval by a kuipa seal; for any workflow'
+  SUP top AUXILIARY
+  MAY ( ipaKUApprovalSeal )
+  X-ORIGIN 'IPA v4.14' )
 ```
 
 Rationale for the classes:
@@ -465,17 +545,31 @@ Rationale for the classes:
   purge, `host-del`) does not make the voucher usable again. Its
   `ipaKULease` is the voucher's `not_after`; the daemon purges the
   record an hour after it.
+* `ipaKUApprovalRequest` (STRUCTURAL) is one pending request, a child of
+  `cn=approvals,cn=kuipa,cn=etc,$SUFFIX` created by FreeIPA for the
+  requester.
+* `ipaKUApprovalGated` (auxiliary) marks an entry, such as a certificate
+  profile or a CA, whose use needs the approvals of the seal named in
+  `ipaKUApprovalSeal`.
 * `ipaKUSealUnlocks`/`ipaKUReleaseUses` stay MAY and multi-valued —
   the per-server counter idiom (§7.6.7) depends on per-value
   add/delete, which SINGLE-VALUE would forbid.
 
-## 5. Entry and index layout (install-time LDIF sketch)
+## 5. Entry and index layout
+
+The containers `74-kuipa.update` creates (nothing in kuipa or FreeIPA uses
+`cn=keys` today):
 
 ```
 dn: cn=kuipa,cn=etc,$SUFFIX
 objectClass: top
 objectClass: nsContainer
 cn: kuipa
+
+dn: cn=keys,cn=kuipa,cn=etc,$SUFFIX
+objectClass: top
+objectClass: nsContainer
+cn: keys
 
 dn: cn=seals,cn=kuipa,cn=etc,$SUFFIX
 objectClass: top
@@ -512,16 +606,35 @@ objectClass: top
 objectClass: nsContainer
 objectClass: ipaKURealmConfig
 cn: sign-policy
+ipaKUSignPolicy: {"purposes": {"ipa-backup": {"groups": ["ipaservers"]}}}
+
+dn: cn=approvals,cn=kuipa,cn=etc,$SUFFIX
+objectClass: top
+objectClass: nsContainer
+cn: approvals
+
+dn: cn=KUIPA Seal Administrators,cn=privileges,cn=pbac,$SUFFIX
+objectClass: top
+objectClass: groupOfNames
+objectClass: nestedGroup
+cn: KUIPA Seal Administrators
+description: Manage kuipa seals and realm limits
+member: cn=admins,cn=groups,cn=accounts,$SUFFIX
 ```
+
+The signing policy shown is the default: it lets the IPA servers sign
+backups. Each server's installer also adds `ipaKUMasterEscrow` to
+its own `cn=$FQDN,cn=masters,cn=ipa,cn=etc,$SUFFIX` entry. The delegation
+entries under `cn=s4u2proxy` are in §8.7.
 
 Index entries (389-ds `cn=config` LDIF, presence+eq as noted):
 
 ```
 dn: cn=ipaKUSealOwner,cn=index,cn=userRoot,cn=ldbm database,cn=plugins,cn=config
-changetype: add
 objectClass: top
 objectClass: nsIndex
 cn: ipaKUSealOwner
+nsSystemIndex: false
 nsIndexType: eq
 
 dn: cn=ipaKUSealManager,cn=index,...   nsIndexType: eq
@@ -563,7 +676,7 @@ bindings up to 4096 values. `DirectoryString` (max 2 GB in 389-ds)
 covers all of these; only the 16 KiB deposits approach any practical
 limit.
 
-## 8. Access control (proposal)
+## 8. Access control
 
 ### 8.1 The actor model, restated
 
@@ -583,7 +696,10 @@ follow from it — the daemon never gets more than its operations need:
 | seals, deposits, releases (§7.6) | the daemon, after accepting the owner's token | the whole `cn=seals,cn=kuipa,cn=etc` subtree |
 | device escrow (`DESIGN-recovery.md` §2) | the daemon | `ipaKUDeviceEscrow` on the user's entry |
 | server escrow key (§7.6.6) | each server's daemon | `ipaKUServerEscrowKey` on **its own** `cn=masters` entry |
-| trusts (§17.4) | the daemon | add/delete exact `ipaKUTrustInvitation` and `ipaKUTrustPending` values, `ipaKUTrustedRealm`; add cross-realm `krbtgt` principals and their keys |
+| trusts (§17.4) | the daemon | add/delete exact `ipaKUTrustInvitation` and `ipaKUTrustPending` values, `ipaKUTrustedRealm`; add trusted domain objects and cross-realm `krbtgt` principals under `cn=ad,cn=trusts`, and set their keys; reads ID ranges and the fallback primary group |
+| trust removal (`ipa trust-del`) | the caller, a member of `trust admins` | `ipaKUTrustedRealm` |
+| anchor exchange (§4.2) | the daemon | none — reads the replication topology segments |
+| approval requests (`ipa approval-*`) | the caller, through the IPA API | add an entry under `cn=approvals,cn=kuipa,cn=etc` |
 | realm settings (`recovery`, `vouchers`, `seal-limits`, `sign-policy`) | the daemon reads; the framework writes | daemon: read only; administrators: write |
 | keys operation (§18) | the daemon reads | none — reads `cn=masters` and `ipaConfigString`, both already readable |
 
@@ -607,16 +723,32 @@ administrators can still remove a removed server's principals. A deny
 overrides every allow; the Directory Manager (the first master's
 installer) is not subject to ACIs.
 
+```
+aci: (target = "ldap:///krbprincipalname=ipa-ku/*@$REALM,cn=services,cn=accounts,$SUFFIX")
+  (targetattr = "*")
+  (version 3.0; acl "only IPA server hosts add or change ipa-ku principals";
+  deny (add, write)
+  groupdn != "ldap:///cn=ipaservers,cn=hostgroups,cn=accounts,$SUFFIX";)
+
+aci: (target = "ldap:///krbprincipalname=ipa-ku/*@$REALM,cn=services,cn=accounts,$SUFFIX")
+  (targetattr = "*")
+  (version 3.0; acl "only IPA server hosts delete ipa-ku principals";
+  deny (delete)
+  userdn = "ldap:///fqdn=*,cn=computers,cn=accounts,$SUFFIX" and
+  groupdn != "ldap:///cn=ipaservers,cn=hostgroups,cn=accounts,$SUFFIX";)
+```
+
 ### 8.3 ACIs for the daemon
 
-Raw ACIs, installed under `cn=etc` / the suffix (FreeIPA
-`install/updates/*.update` style). `$SUFFIX` is the base DN; the daemon
+Raw ACIs from `74-kuipa.update`, on the `$SUFFIX` entry unless noted.
+They are wrapped here for reading. `$SUFFIX` is the base DN; the daemon
 principals are abbreviated `$KUIPA_DAEMONS` =
 `krbprincipalname=ipa-ku/*@$REALM,cn=services,cn=accounts,$SUFFIX`.
 
 **Escrow bindings on principal entries** (hosts by FQDN, services and
-users by principal name under `cn=accounts`; §7.5). Read includes the
-lock check:
+users by principal name under `cn=accounts`; §7.5). These entries do not
+carry the class until the daemon first writes escrow state, so it may add
+that one class value, and no other, to any principal entry:
 
 ```
 aci: (targetfilter = "(objectClass=ipaKUPrincipalEscrow)")
@@ -626,11 +758,18 @@ aci: (targetfilter = "(objectClass=ipaKUPrincipalEscrow)")
   (version 3.0; acl "kuipa daemons manage escrow state on principals";
   allow (write, read, search, compare)
   userdn = "ldap:///$KUIPA_DAEMONS";)
+
+aci: (targetfilter = "(objectClass=krbPrincipalAux)")
+  (targattrfilters = "add=objectClass:(objectClass=ipaKUPrincipalEscrow)")
+  (version 3.0; acl "kuipa daemons add the escrow class to principals";
+  allow (write)
+  userdn = "ldap:///$KUIPA_DAEMONS";)
 ```
 
 **First contact and staging on host entries** (the OTP as Kerberos key
 is consumed by deleting `userPassword`; staging replaces
-`krbPrincipalExpiration`; the TODO also wants `enrolledBy` set here):
+`krbPrincipalExpiration`; the ACI also covers `enrolledBy`, which first
+contact does not set yet, see TODO.md):
 
 ```
 aci: (target = "ldap:///fqdn=*,cn=computers,cn=accounts,$SUFFIX")
@@ -703,12 +842,10 @@ aci: (target = "ldap:///cn=seals,cn=kuipa,cn=etc,$SUFFIX")
 **Server escrow keys** — a daemon replaces only its own key. The `cn`
 of a master entry is the server's FQDN and the binding principal's
 name embeds the same FQDN, but 389-ds ACI expressions cannot relate
-the two, so the robust form is a per-server ACI written at
-install/replica-add time; a group-wide grant with daemons
-self-limiting by convention is the weaker fallback:
+the two, so each server's installer or upgrade adds one ACI naming that
+server:
 
 ```
-# per server, at ipa-server-install / replica add:
 aci: (target = "ldap:///cn=$FQDN,cn=masters,cn=ipa,cn=etc,$SUFFIX")
   (targetattr = "ipaKUServerEscrowKey")
   (version 3.0; acl "kuipa daemon $FQDN sets its escrow key";
@@ -716,10 +853,10 @@ aci: (target = "ldap:///cn=$FQDN,cn=masters,cn=ipa,cn=etc,$SUFFIX")
   userdn = "ldap:///krbprincipalname=ipa-ku/$FQDN@$REALM,cn=services,cn=accounts,$SUFFIX";)
 ```
 
-**Trusts** — invitations are consumed by deleting one exact value, so
-the group gets `write` (add + delete) on the three attributes only, and
-the daemon creates the cross-realm `krbtgt` principals with keys as
-`ipa-getkeytab -P` does:
+**Trusts** — an invitation, and a pending trust awaiting its confirmation
+code, are consumed by deleting one exact value, so the daemons get `write`
+(add + delete) on the three attributes only. A pending trust holds the
+trust secret, so no other ACI covers `ipaKUTrustPending`:
 
 ```
 aci: (target = "ldap:///cn=trusts,cn=kuipa,cn=etc,$SUFFIX")
@@ -728,12 +865,80 @@ aci: (target = "ldap:///cn=trusts,cn=kuipa,cn=etc,$SUFFIX")
   allow (write, read, search, compare)
   userdn = "ldap:///$KUIPA_DAEMONS";)
 
-aci: (target = "ldap:///cn=*,cn=kerberos,$SUFFIX")
-  (targetfilter = "(objectClass=krbPrincipal)")
-  (targetattr = "objectClass || cn || krbPrincipalName || krbCanonicalName ||
-                 krbPrincipalKey || krbPasswordExpiration")
-  (version 3.0; acl "kuipa daemons create cross-realm krbtgt principals";
-  allow (add, write)
+# on cn=trusts,cn=kuipa,cn=etc,$SUFFIX:
+aci: (targetattr = "ipaKUTrustedRealm")
+  (version 3.0; acl "trust admins forget the kuipa partners of deleted trusts";
+  allow (read, write, search, compare)
+  groupdn = "ldap:///cn=trust admins,cn=groups,cn=accounts,$SUFFIX";)
+```
+
+The trust itself is recorded as `ipa trust-add` records one: a trusted
+domain object under `cn=ad,cn=trusts`, which SSSD reads, with the
+cross-realm `krbtgt` principals as its children, given keys with
+`KEYTAB_GET` as `ipa-getkeytab -P` does. The daemons add and replace, but
+never delete: `ipa trust-del` removes a trust.
+
+```
+# on cn=ad,cn=trusts,$SUFFIX:
+aci: (targetattr = "objectClass || cn || uid || uidNumber || gidNumber ||
+                 homeDirectory || ipaNTFlatName || ipaNTTrustPartner ||
+                 ipaNTTrustedDomainSID || ipaNTTrustType ||
+                 ipaNTTrustAttributes || ipaNTTrustDirection ||
+                 ipaNTTrustPosixOffset || ipaNTSupportedEncryptionTypes ||
+                 ipaNTTrustAuthIncoming || ipaNTTrustAuthOutgoing ||
+                 ipaPartnerTrustType || krbPrincipalName ||
+                 krbCanonicalName || krbTicketFlags || krbPrincipalKey ||
+                 krbPasswordExpiration || krbLastPwdChange ||
+                 ipaAllowedToPerform")
+  (version 3.0; acl "kuipa daemons record trusted domain objects and cross-realm principals";
+  allow (add, write, read, search, compare)
+  userdn = "ldap:///$KUIPA_DAEMONS";)
+
+aci: (targetattr = "ipaProtectedOperation;write_keys")
+  (version 3.0; acl "kuipa daemons set the keys of cross-realm principals";
+  allow (write)
+  userdn = "ldap:///$KUIPA_DAEMONS";)
+```
+
+Those objects need values from the realm's configuration, which the
+daemons may only read:
+
+```
+aci: (target = "ldap:///cn=*,cn=*,cn=etc,$SUFFIX")
+  (targetattr = "ipaNTFallbackPrimaryGroup || ipaNTSecurityIdentifier")
+  (version 3.0; acl "kuipa daemons read the fallback primary group of trusted domain objects";
+  allow (read, search, compare)
+  userdn = "ldap:///$KUIPA_DAEMONS";)
+
+aci: (target = "ldap:///cn=*,cn=ranges,cn=etc,$SUFFIX")
+  (targetattr = "objectClass || cn || ipaBaseID || ipaIDRangeSize ||
+                 ipaRangeType")
+  (version 3.0; acl "kuipa daemons read the ID ranges of the realm";
+  allow (read, search, compare)
+  userdn = "ldap:///$KUIPA_DAEMONS";)
+```
+
+**Topology — read only.** The anchor exchange (§4.2) talks to the servers
+this one replicates with; without this a server finds no neighbours:
+
+```
+aci: (target = "ldap:///cn=*,cn=*,cn=topology,cn=ipa,cn=etc,$SUFFIX")
+  (targetfilter = "(objectClass=ipaReplTopoSegment)")
+  (targetattr = "objectClass || cn || ipaReplTopoSegmentLeftNode ||
+                 ipaReplTopoSegmentRightNode")
+  (version 3.0; acl "kuipa daemons read topology segments";
+  allow (read, search, compare)
+  userdn = "ldap:///$KUIPA_DAEMONS";)
+```
+
+**Seal administrators** — the daemon checks that a caller of an
+administrative operation is a member of the privilege:
+
+```
+# on cn=KUIPA Seal Administrators,cn=privileges,cn=pbac,$SUFFIX:
+aci: (targetattr = "cn || objectClass || member")
+  (version 3.0; acl "kuipa daemons check seal administrator privilege";
+  allow (read, search, compare)
   userdn = "ldap:///$KUIPA_DAEMONS";)
 ```
 
@@ -757,6 +962,7 @@ principal itself, proxied by the daemon's delegated ticket, and must be
 allowed on the caller's **own** entry:
 
 ```
+# on cn=accounts,$SUFFIX:
 aci: (target = "ldap:///cn=*,cn=accounts,$SUFFIX")
   (targetfilter = "(objectClass=ipaKUPrincipalEscrow)")
   (targetattr = "ipaKUEscrowBinding || ipaKUEscrowFileBinding")
@@ -765,24 +971,43 @@ aci: (target = "ldap:///cn=*,cn=accounts,$SUFFIX")
   userdn = "ldap:///self";)
 ```
 
-Staging runs as the admin who stages (`host-add --stage`), which is
-an authorisation decision, not self-service: it is a framework
-permission (§8.6), not a raw ACI, so administrators can delegate it to
-helpdesk without touching `cn=etc`.
+Any authenticated user may add an approval request and read the pending
+ones. A forged entry is harmless: before acting, a workflow opens the
+sealed request again and compares it with the entry and with what it is
+about to do.
+
+```
+# on cn=approvals,cn=kuipa,cn=etc,$SUFFIX:
+aci: (targetattr = "objectClass || cn || ipaKUApprovalKind ||
+                 ipaKUApprovalRequester || ipaKUApprovalSeal ||
+                 ipaKUApprovalRelease || ipaKUApprovalSealed ||
+                 ipaKUApprovalData")
+  (version 3.0; acl "users add and read approval requests";
+  allow (add, read, search, compare)
+  userdn = "ldap:///all";)
+```
+
+Staging will run as the admin who stages (`host-add --stage`, not
+implemented yet), which is an authorisation decision, not self-service: it
+is to be a framework permission (§8.6), not a raw ACI, so administrators
+can delegate it to helpdesk without touching `cn=etc`.
 
 ### 8.5 Read posture
 
 FreeIPA's default "Enable Anonymous access" ACI exposes a fixed list of
-common attributes; none of the `ipaKU*` attributes are in it, so by
-default **no one but the ACIs above can read or search any kuipa
-attribute**. The proposal keeps it that way:
+common attributes; none of the `ipaKU*` attributes are in it, so a kuipa
+attribute is readable only where an ACI above or a permission of §8.6 says
+so:
 
-* **Seal subtree** (`cn=seals` and children): no read ACI for anyone
-  but the daemons — seal entries carry sealed session keys and
+* **Seal subtree** (`cn=seals` and children): the raw ACIs let only the
+  daemons read it — seal entries carry sealed session keys and
   per-device public keys, and the owner's access path is the protocol,
-  not the directory. A future framework front end (§7.6.11 TODO) would
-  add an explicit permission, never a subtree-wide authenticated-read
-  ACI.
+  not the directory. Seal administrators read six attributes of a seal
+  through a permission (§8.6): `cn`, `objectClass`, owner, name, state
+  and policy. The keys, devices, members, deposits and releases stay with
+  the daemons.
+* **Approval requests**: every authenticated user reads them (§8.4),
+  including `ipaKUApprovalData`, the request in the clear.
 * **Device escrow** (`ipaKUDeviceEscrow` on user entries): daemon-only;
   the values are sealed to device keys, but they are nobody else's
   business either.
@@ -794,27 +1019,31 @@ attribute**. The proposal keeps it that way:
 
 ### 8.6 FreeIPA permissions (framework layer)
 
-Administrator-facing knobs become managed permissions, so they can be
-delegated through roles instead of editing ACIs:
+Administrator-facing access is granted with managed permissions, so it can
+be delegated through roles instead of editing ACIs. FreeIPA defines these
+in `ipaserver/plugins/seal.py`, for the `KUIPA Seal Administrators`
+privilege:
 
-```sh
-# Realm settings: who may set the four JSON knobs. Add to a new
-# privilege, e.g. "Kuipa Configuration", granted to admins by default.
-ipa permission-add 'Manage kuipa realm settings' \
-  --attrs={ipaKURecovery,ipaKUVouchers,ipaKUSealLimits,ipaKUSignPolicy} \
-  --type=attr --bindtype=permission
+| permission | on | rights | attributes |
+|---|---|---|---|
+| `System: Read kuipa Seals` | `ipaKUSeal` entries in `cn=seals,cn=kuipa,cn=etc` | read, search, compare | `cn`, `objectClass`, `ipaKUSealOwner`, `ipaKUSealName`, `ipaKUSealState`, `ipaKUSealPolicy` |
+| `System: Read kuipa Seal Limits` | `cn=seal-limits,cn=kuipa,cn=etc` | read, search, compare | `cn`, `objectClass`, `ipaKUSealLimits` |
+| `System: Modify kuipa Seal Limits` | `cn=seal-limits,cn=kuipa,cn=etc` | write | `ipaKUSealLimits` |
 
-# Staging: who may run host-add --stage / stage for a host.
-ipa permission-add 'Stage kuipa host enrollment' \
-  --attrs={ipaKUStaged,krbPrincipalExpiration} \
-  --type=attr --bindtype=permission
+There is no permission to write a seal: `ipa seal-revoke` asks the daemon,
+which checks the privilege itself and logs the revocation.
 
-# Seal administration front end (future): read/search on the seal
-# subtree for the framework's list/revoke commands.
-ipa permission-add 'Read kuipa seals' \
-  --filter='(objectClass=ipaKUSeal)' \
-  --subtree=cn=seals,cn=kuipa,cn=etc,$SUFFIX
-```
+`ipaKUApprovalSeal` is part of the existing read and modify permissions of
+the entries it can gate: `System: Read CAs` and `System: Modify CA`,
+`System: Read Certificate Profiles` and `System: Modify Certificate
+Profile`, `System: Read Vaults` and `System: Modify Vaults`.
+
+Not implemented yet:
+
+* a permission for the other realm settings, `ipaKURecovery`,
+  `ipaKUVouchers` and `ipaKUSignPolicy`;
+* a permission to stage hosts, writing `ipaKUStaged` and
+  `krbPrincipalExpiration`, for `host-add --stage`.
 
 The raw daemon ACIs of §8.3 stay out of the permission framework
 deliberately: they are infrastructure, installed and upgraded by the
@@ -830,3 +1059,33 @@ lets the daemon obtain the proxied ticket an LDAP SASL GSSAPI bind
 accepts. The ACIs in §8.4 then see the *caller's* identity. Without
 the rule, Kerberos joins and registrations fail closed before any
 directory check runs.
+
+The second rule lets the IPA API call kuipad as the user who runs an `ipa`
+command, for `seal-revoke` and `approval-*`. Each server's installer adds
+its own principals to these entries:
+
+```
+dn: cn=kuipa,cn=s4u2proxy,cn=etc,$SUFFIX
+objectClass: ipaKrb5DelegationACL
+objectClass: groupOfPrincipals
+objectClass: top
+cn: kuipa
+memberPrincipal: ipa-ku/$FQDN@$REALM
+ipaAllowedTarget: cn=kuipa-ldap,cn=s4u2proxy,cn=etc,$SUFFIX
+
+dn: cn=kuipa-ldap,cn=s4u2proxy,cn=etc,$SUFFIX
+objectClass: groupOfPrincipals
+objectClass: top
+cn: kuipa-ldap
+memberPrincipal: ldap/$FQDN@$REALM
+
+dn: cn=kuipa-http-targets,cn=s4u2proxy,cn=etc,$SUFFIX
+objectClass: groupOfPrincipals
+objectClass: top
+cn: kuipa-http-targets
+memberPrincipal: ipa-ku/$FQDN@$REALM
+
+# added to the existing entry:
+dn: cn=ipa-http-delegation,cn=s4u2proxy,cn=etc,$SUFFIX
+ipaAllowedTarget: cn=kuipa-http-targets,cn=s4u2proxy,cn=etc,$SUFFIX
+```
