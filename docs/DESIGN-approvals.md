@@ -16,7 +16,7 @@ holding the factors.
 |---|---|
 | the `approvals` policy field, release requests, approvals, denials | implemented |
 | the release check and the request in `IPEQ` | implemented |
-| `kuipa seal request`, `pending`, `approve`, `deny`, `open --request` | implemented, tested against a real KDC; the LDAP side **not yet run against FreeIPA** |
+| `kuipa seal request`, `pending`, `approve`, `deny`, `open --request` | implemented, tested against a real KDC; on FreeIPA, CI runs requests, approvals and refusals through `ipa cert-request`, `cert-revoke` and `approval-*`, not yet through these commands |
 
 ## 1. Policy
 
