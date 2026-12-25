@@ -64,7 +64,7 @@ kuipa enroll --server ipa1.example.test --enrollment-file string.txt
 
 The OTP doubles as the host's temporary Kerberos key, so the join is
 authenticated with Kerberos and the host gets its real keys straight away.
-On realms where `host-add` does not set that key yet, add `--ldap-otp` to
+FreeIPA's `host-add` does not set that key yet, so there add `--ldap-otp` to
 have the server check the OTP with an LDAP bind instead.
 
 **With a user's password** (anyone allowed to join hosts):
@@ -163,8 +163,11 @@ still has to run.
 
 `kuipa enroll` does what `ipa-join` does. The rest of
 `ipa-client-install` (SSSD, certificates, DNS update and so on) is not its
-job; integrating it into the installer is part of the pending FreeIPA
-work.
+job. On the FreeIPA development branch `ipa-client-install` calls it: give
+the enrollment string as the password (`-w`, or `-W` to be asked for it),
+or join as an administrator with `-p`. The administrator route trusts the
+realm on first use; the string pins an anchor. Vouchers and staged bundles
+still need `kuipa enroll` itself.
 
 ## Secrets never come from the command line
 
