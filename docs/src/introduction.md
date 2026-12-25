@@ -35,10 +35,11 @@ cryptography is FIPS 203 ML-KEM, FIPS 204 ML-DSA, HKDF, AES-256-GCM and
 SHA-2 from OpenSSL, within the system's crypto policy.
 
 > **Status: research prototype.** The protocol and its formats still
-> change, and parts of the FreeIPA integration (the LDAP schema, access
-> controls, `ipa` commands and installer options) do not exist yet. Do not
-> use kuipa to protect a production realm. Each chapter says what works
-> today and what is planned.
+> change. The FreeIPA integration (the LDAP schema, access controls, `ipa`
+> commands and installers) is on a FreeIPA development branch and in no
+> FreeIPA release; a few parts of it are still missing. Do not use kuipa to
+> protect a production realm. Each chapter says what works today and what
+> is planned.
 
 ## The pieces
 
