@@ -11,6 +11,75 @@ up; repeat it on each, and they find each other.
 > missing). The steps below show what the installers set up, and how to do
 > it by hand. Use them on a test realm only.
 
+## Standalone host with localkdc
+
+Instead of configuring LDAP and httpd, install `kuipa-server` and `localkdc`.
+On Fedora 45, `systemd` supplies `systemd-userdbd`; install `sssd-proxy`,
+`sssd-krb5` and `krb5-pkinit` for the default localkdc setup. Run
+`lkdcctl setup` and verify `lkdcctl kinit alice` as a regular user before
+provisioning kuipa. If authentication fails on an enforcing host, check the
+KDC and PAM helper journals and SELinux denials. Then mount private
+removable storage and run as root:
+
+```sh
+kuipa-local-setup /mnt/offline/kuipa-keys.tar
+```
+
+This creates `ipa-ku/<short-host>.localkdc.site@REALM`, exports a dedicated
+keytab, generates server and Tang keys, pins the anchor and enables
+`kuipad-local.socket`. The backup contains **plaintext private keys**.
+Unmount it and keep it offline. Setup prefers `systemd-creds` TPM2 sealing.
+Without it, the daemon warns at every start: a disk image can expose the
+server share, including ticket-only data. TPM protection does not prevent
+rollback of revocations or counters. Keep current backups of the directory
+state and renewed keys too. After TPM loss, stop the service and socket,
+restore the corresponding private JWKs under `/var/lib/kuipad-local` with
+mode 0600, remove `.tpm2` for plaintext recovery and restart the socket.
+Do not replace newer directory records with an old snapshot.
+
+`lkdcctl` configures MIT Kerberos to reach `/run/localkdc/kdc.sock`.
+Clients talk separately to `/run/kuipad-local.sock`; the daemon accepts
+tickets from its keytab. Select the local profile without changing the
+system default realm or overwriting IPA enrollment:
+
+```sh
+export KUIPA_REALM=$(cat /etc/localkdc/realm)
+kinit "alice@$KUIPA_REALM"
+kuipa seal list
+```
+
+`kuipa --client-realm REALM` selects the same profile. Kerberos selects
+the credentials. Use qualified principals such as `alice@REALM` in policy.
+The public profile and pins live in `/etc/kuipa/realms/REALM`, host state
+in `/var/lib/kuipa/realms/REALM`; `KUIPA_CONFIG_DIR` and `KUIPA_STATE_DIR`
+override the parent directories. Leave the selector unset for the usual
+IPA paths. Enrollment in IPA does not migrate local seals.
+
+For unattended escrow, allow the keytab principal in `local.services`
+(for example `HTTP/test.localkdc.site@REALM`), then use `kuipa protect
+--keytab FILE` or `kuipa protect --file SECRET --keytab FILE`. Enable
+`kuipa-unseal-local@REALM.service` and order consumers after it. Never
+protect the daemon's own keytab, or the files it needs to start.
+
+Edit `/etc/kuipa/kuipad-local.json` and restart `kuipad-local.service`
+to change the `local` object. `admin_group` names a UNIX group (default:
+no seal administrators), `services` lists exact `service/host@REALM`
+principals (default: none), `limits` and `recovery` set seal limits and
+helpdesk recovery. Changing `key_dir` also requires updating the unit's
+`ReadWritePaths` and file labels. The service uses UID 0 without capabilities
+for complete userdb records. It admits regular users from UID 1000, pins
+their UID, checks account lock and validity even for device-only release,
+and includes the primary group. Expire the UNIX account to block device
+access; expiring only the KDC principal stops new tickets, not device use.
+
+This mode serves seals, sharing, approvals, recovery, file and keytab
+escrow, the transparency log and Tang. For the Clevis kuipa pin, use
+`"url":"unix:/run/kuipad-local.sock"` with the thumbprint from
+`kuipad tang-thp --config /etc/kuipa/kuipad-local.json`. Local Tang
+requires a running local service; it cannot unlock the disk it lives on.
+No enrollment, peer exchange, trusts, vouchers, custody handlers, signing
+or IPA passkey factor. Passkey-wrapped device keys still work.
+
 ## What the server needs
 
 ```mermaid
