@@ -14,7 +14,7 @@ kuipa-gssapi = { path = "../kuipa-gssapi" }
 kuipa-ldap = { path = "../kuipa-ldap" }
 native-ossl.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 synta = { version = "0.5.2", default-features = false, features = ["std"] }
 synta-certificate = { version = "0.5.2", default-features = false, features = ["std", "derive"] }
 tang-pqc.workspace = true
@@ -23,7 +23,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 listenfd = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "env-filter"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 
 [dev-dependencies]
 rustls-native-ossl = "0.4.0"
