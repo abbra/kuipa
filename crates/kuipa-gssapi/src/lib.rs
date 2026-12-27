@@ -181,6 +181,23 @@ impl GssServerCred {
     ///   missing, wrong principal, or Kerberos library error).
     /// - [`GssError::Krb5`] — Heimdal could not open the keytab.
     pub fn acquire(service_name: &str, keytab_file: &str) -> Result<Self, GssError> {
+        Self::from_keytab(service_name, keytab_file, false)
+    }
+
+    /// Accept for an exact Kerberos principal, without host canonicalization
+    /// or acquiring initiator credentials. Use a dedicated keytab on Heimdal,
+    /// whose acceptor matches all entries in the file.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::acquire`].
+    pub fn acquire_principal(principal: &str, keytab_file: &str) -> Result<Self, GssError> {
+        Self::from_keytab(principal, keytab_file, true)
+    }
+
+    fn from_keytab(service_name: &str, keytab_file: &str, exact: bool) -> Result<Self, GssError> {
+        #[cfg(heimdal_kerberos)]
+        let _ = exact;
         // Validate strings first so NUL-byte errors are reported before any I/O.
         #[cfg(mit_kerberos)]
         let svc_cstr = cstring(service_name, "service name")?;
@@ -200,7 +217,7 @@ impl GssServerCred {
         })?;
 
         #[cfg(mit_kerberos)]
-        return Self::acquire_mit(&svc_cstr, &kt_cstr);
+        return Self::acquire_mit(&svc_cstr, &kt_cstr, exact);
         #[cfg(heimdal_kerberos)]
         return Self::acquire_heimdal(&kt_cstr);
     }
@@ -208,11 +225,14 @@ impl GssServerCred {
     /// The MIT path: a credential store naming the keytab for both the accept
     /// and the initiate half.
     #[cfg(mit_kerberos)]
-    fn acquire_mit(svc_cstr: &CStr, kt_cstr: &CStr) -> Result<Self, GssError> {
+    fn acquire_mit(svc_cstr: &CStr, kt_cstr: &CStr, exact: bool) -> Result<Self, GssError> {
         let mut minor: ffi::OmUint32 = 0;
-
-        // Import "service_name" as a host-based service name.
-        let svc_name = GssName::import(svc_cstr, &ffi::gss_c_nt_hostbased_service())?;
+        let oid = if exact {
+            ffi::gss_krb5_nt_principal_name()
+        } else {
+            ffi::gss_c_nt_hostbased_service()
+        };
+        let svc_name = GssName::import(svc_cstr, &oid)?;
 
         // Build the credential store: {keytab, client_keytab} both pointing at the
         // same file.  The `keytab` entry provides the ACCEPT credential; `client_keytab`
@@ -264,18 +284,36 @@ impl GssServerCred {
         // If GSS_C_BOTH fails (e.g. no TGT obtainable in a containerised
         // environment without a reachable KDC), fall back to GSS_C_ACCEPT which
         // is sufficient for SPNEGO validation.
-        let mut cred_usage = ffi::GSS_C_BOTH;
+        let mut cred_usage = if exact {
+            ffi::GSS_C_ACCEPT
+        } else {
+            ffi::GSS_C_BOTH
+        };
         // SAFETY: svc_name is a live imported name, cred_store elements
         // point to live CStrings, and the output pointers are valid locals.
         let major = unsafe {
-            Self::acquire_cred_both_then_accept(
-                &raw mut minor,
-                svc_name.0,
-                &raw const cred_store,
-                &raw mut cred_handle,
-                &raw mut actual_mechs,
-                &raw mut time_rec,
-            )
+            if exact {
+                ffi::gss_acquire_cred_from(
+                    &raw mut minor,
+                    svc_name.0,
+                    0,
+                    ffi::GSS_C_NO_OID_SET,
+                    ffi::GSS_C_ACCEPT,
+                    &raw const cred_store,
+                    &raw mut cred_handle,
+                    &raw mut actual_mechs,
+                    &raw mut time_rec,
+                )
+            } else {
+                Self::acquire_cred_both_then_accept(
+                    &raw mut minor,
+                    svc_name.0,
+                    &raw const cred_store,
+                    &raw mut cred_handle,
+                    &raw mut actual_mechs,
+                    &raw mut time_rec,
+                )
+            }
         };
         if major != ffi::GSS_S_COMPLETE {
             cred_usage = ffi::GSS_C_ACCEPT;
