@@ -616,6 +616,11 @@ impl Peers {
     pub async fn run(self: Arc<Self>) {
         let worker = self.clone();
         tokio::spawn(async move { worker.repair_loop().await });
+        self.maintain().await;
+    }
+
+    /// Keep claims fresh, including on a standalone server without gossip.
+    pub async fn maintain(self: Arc<Self>) {
         loop {
             if let Err(e) = self.refresh().await {
                 tracing::warn!("anchor exchange: {e}");

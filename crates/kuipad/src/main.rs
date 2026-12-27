@@ -49,8 +49,7 @@ use std::sync::Arc;
 
 use kuipa_enroll::EnrollServer;
 use kuipa_enroll::server::{Directory as _, SharedDirectory};
-use kuipad::config::{self, Config};
-use kuipad::directory::LdapDirectory;
+use kuipad::config::{self, Config, Validated};
 use kuipad::http::{App, router};
 use kuipad::keystore::{Changes, KeyStore, Role, Rotation};
 use kuipad::peers::{self, KeytabInitiator, Peers, Settings};
@@ -226,23 +225,31 @@ fn own_ranges(
     })
 }
 
-async fn serve(cfg: Config) -> Result<(), Error> {
+async fn serve(deployment: &Validated) -> Result<(), Error> {
+    let cfg = deployment.config();
     let store = KeyStore::new(&cfg.key_dir);
+    if cfg.local.is_some() && !store.tpm_sealed()? {
+        tracing::warn!(
+            "local keys are NOT TPM-sealed: a disk image can expose ticket-only seals and escrow"
+        );
+    }
     let keys = store.load()?;
     let anchor = if cfg.anchor {
         Some(store.anchor()?)
     } else {
         None
     };
-    let keys_service = open_keys_service(&cfg)?;
-    if keys_service.is_some() {
-        tracing::info!("serving the keys operation at /ipa/ku/keys");
-    }
-    let mut ldap = LdapDirectory::new(&cfg)?;
-    if let Some(keys) = &keys_service {
-        ldap.serve_keys(keys.clone());
-    }
-    let directory: SharedDirectory = Arc::new(ldap);
+    let keys_service = open_keys_service(cfg)?;
+    let directory: SharedDirectory = if let Some(local) = &cfg.local {
+        Arc::new(kuipad::local::LocalDirectory::open(cfg, local)?)
+    } else {
+        let mut ldap = deployment.ldap()?;
+        if let Some(keys) = &keys_service {
+            tracing::info!("serving the keys operation at /ipa/ku/keys");
+            ldap.serve_keys(keys.clone());
+        }
+        Arc::new(ldap)
+    };
     let servers = directory.servers().unwrap_or_else(|e| {
         tracing::warn!("cannot list servers ({e}); advertising only this one");
         vec![cfg.server.clone()]
@@ -255,14 +262,14 @@ async fn serve(cfg: Config) -> Result<(), Error> {
         keys.signing.public(),
     )?;
     let mut info = cfg.realm_info(servers, anchor.as_ref().map(|a| *a.public().thumbprint()))?;
-    info.sid = own_sid(&cfg, info.sid.take(), &*directory);
+    info.sid = own_sid(cfg, info.sid.take(), &*directory);
     // Unlike the SID, no fallback: a directory that cannot tell would make
     // partners derive the name from the DNS label and disagree with the PACs.
     info.flat_name = directory.flat_name()?;
-    info.ranges = own_ranges(&cfg, &*directory);
+    info.ranges = own_ranges(cfg, &*directory);
     let ca_certs = info.ca_certs.clone();
     let ledger = open_ledger(
-        &cfg,
+        cfg,
         &store,
         kuipa_enroll::merkle::TreeHash::for_signer(keys.signing.public().alg()),
     )?;
@@ -271,7 +278,7 @@ async fn serve(cfg: Config) -> Result<(), Error> {
             .with_policy(tang_pqc::Policy::from_system()?)
             .with_ledger(ledger.clone()),
     );
-    let settings = peer_settings(&cfg, ca_certs);
+    let settings = peer_settings(cfg, ca_certs);
     let initiator = KeytabInitiator::new(cfg.keytab.clone(), cfg.principal.clone());
     let initiator = Arc::new(if cfg.gssproxy {
         initiator.with_gssproxy()
@@ -286,9 +293,16 @@ async fn serve(cfg: Config) -> Result<(), Error> {
         initiator,
         store,
     )?;
-    server.set_voucher_spender(peers.voucher_spender());
-    tokio::spawn(peers.clone().run());
-    spawn_maintenance(&cfg, &server, &directory)?;
+    let peers = if cfg.local.is_some() {
+        // Renew our own claim and vouch without running gossip or accepting peers.
+        tokio::spawn(peers.maintain());
+        None
+    } else {
+        server.set_voucher_spender(peers.voucher_spender());
+        tokio::spawn(peers.clone().run());
+        spawn_maintenance(cfg, &server, &directory)?;
+        Some(peers)
+    };
     let tang = TangKeys::new(&cfg.key_dir).server()?.map(Arc::new);
     if tang.is_some() {
         tracing::info!("serving post-quantum Tang at /ipa/ku/tang");
@@ -297,10 +311,11 @@ async fn serve(cfg: Config) -> Result<(), Error> {
         .with_tang(tang)
         .with_keys(keys_service)
         .with_limiter(kuipad::limit::Limiter::new(cfg.rate_limit))
-        .with_peers(peers)
         .with_ledger(ledger);
-    let app = router(Arc::new(app));
-
+    let app = match peers {
+        Some(peers) => router(Arc::new(app.with_peers(peers))),
+        None => kuipad::http::local_router(app),
+    };
     listen(app, &cfg.listen).await
 }
 
@@ -355,12 +370,25 @@ async fn listen(app: axum::Router, listen: &str) -> Result<(), Error> {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::UnixListener::from_std(listener)?;
         tracing::info!("serving on the socket-activated Unix socket");
-        axum::serve(listener, app).await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<kuipad::http::PeerUid>(),
+        )
+        .await?;
     } else if let Some(path) = listen.strip_prefix("unix:") {
-        let _ = std::fs::remove_file(path);
+        use std::os::unix::fs::FileTypeExt as _;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_socket()
+        {
+            std::fs::remove_file(path)?;
+        }
         let listener = tokio::net::UnixListener::bind(path)?;
         tracing::info!("serving on {path}");
-        axum::serve(listener, app).await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<kuipad::http::PeerUid>(),
+        )
+        .await?;
     } else {
         let listener = tokio::net::TcpListener::bind(listen).await?;
         tracing::info!("serving on {listen}");
@@ -403,8 +431,9 @@ fn head_of(store: &KeyStore) -> Result<(u64, kuipa_enroll::merkle::Hash), Error>
 }
 
 /// `trust-invitation`: issue an invitation for another realm (§17.4).
-fn trust_invitation(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Error> {
-    let directory = LdapDirectory::new(cfg)?;
+fn trust_invitation(deployment: &Validated, store: &KeyStore, args: &Args) -> Result<(), Error> {
+    let cfg = deployment.config();
+    let directory = deployment.ldap()?;
     kuipa_enroll::trust::check_domain_level(directory.domain_level()?)?;
     let anchor = store.anchor()?;
     let direction = if args.flag("two-way") {
@@ -425,7 +454,9 @@ fn trust_invitation(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), E
 }
 
 /// `establish-trust`: trust the realm that issued an invitation (§17.4).
-fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Error> {
+fn establish_trust(deployment: &Validated, store: &KeyStore, args: &Args) -> Result<(), Error> {
+    let cfg = deployment.config();
+    let directory = deployment.ldap()?;
     let file = args
         .option("invitation-file")
         .ok_or("--invitation-file is required")?;
@@ -460,7 +491,6 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
         &cfg.server,
         keys.signing.public(),
     )?;
-    let directory = LdapDirectory::new(cfg)?;
     let mut info = cfg.realm_info(
         directory
             .servers()
@@ -528,12 +558,12 @@ fn establish_trust(cfg: &Config, store: &KeyStore, args: &Args) -> Result<(), Er
 /// `confirm-trust`: record the trust a partner established from this realm's
 /// invitation, once its administrator passed on the confirmation code
 /// (§17.4).
-fn confirm_trust(cfg: &Config, args: &Args) -> Result<(), Error> {
+fn confirm_trust(deployment: &Validated, args: &Args) -> Result<(), Error> {
     let domain = args.option("domain").ok_or("--domain is required")?;
     let code = kuipa_enroll::trust::ConfirmationCode::parse(
         args.option("code").ok_or("--code is required")?,
     )?;
-    let directory = LdapDirectory::new(cfg)?;
+    let directory = deployment.ldap()?;
     kuipa_enroll::trust::check_domain_level(directory.domain_level()?)?;
     let partner = kuipa_enroll::trust::confirm(&directory, domain, code, tang_pqc::now())?;
     println!(
@@ -570,14 +600,23 @@ fn reexec_unprivileged(cfg: &Config, args: &Args) -> Result<(), Error> {
 }
 
 fn run(args: &Args) -> Result<(), Error> {
-    let cfg = Config::load(&args.config)?;
-    reexec_unprivileged(&cfg, args)?;
+    let deployment = Config::load(&args.config)?;
+    let cfg = deployment.config();
+    if cfg.local.is_some()
+        && matches!(
+            args.command.as_str(),
+            "enrollment-string" | "add-voucher-key" | "keys-broker"
+        )
+    {
+        return Err("this operation requires FreeIPA".into());
+    }
+    reexec_unprivileged(cfg, args)?;
     let store = KeyStore::new(&cfg.key_dir);
     match args.command.as_str() {
         "serve" => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
-            .block_on(serve(cfg)),
+            .block_on(serve(&deployment)),
         "keys-broker" => {
             let keys = cfg.keys_service()?.ok_or("custody handlers are disabled")?;
             let listener = listenfd::ListenFd::from_env()
@@ -586,7 +625,7 @@ fn run(args: &Args) -> Result<(), Error> {
             // Through gssproxy, as the daemon does, but under its own service
             // section (`contrib/gssproxy-kuipad-keys.conf.example`): the broker
             // is the only one that accepts a custody caller's token.
-            let mut directory = LdapDirectory::new(&cfg)?;
+            let mut directory = deployment.ldap()?;
             directory.serve_keys(Arc::new(kuipad::keys::KeysBackend::Local(keys)));
             kuipad::keys::LocalKeys::serve_broker(&listener, &|request| {
                 directory.broker_fetch(request)
@@ -605,8 +644,8 @@ fn run(args: &Args) -> Result<(), Error> {
             println!("{}", store.anchor()?.public().thumbprint());
             Ok(())
         }
-        "enrollment-string" => enrollment_string(&cfg, &store, args),
-        "rotate-anchor" => rotate_anchor(&cfg, &store, args),
+        "enrollment-string" => enrollment_string(cfg, &store, args),
+        "rotate-anchor" => rotate_anchor(cfg, &store, args),
         "tang-keygen" => {
             println!("{}", TangKeys::new(&cfg.key_dir).generate()?);
             eprintln!("kuipad: restart the daemon to serve Tang");
@@ -636,9 +675,9 @@ fn run(args: &Args) -> Result<(), Error> {
             Ok(())
         }
         "rotate-keys" => rotate_keys(&store, args),
-        "trust-invitation" => trust_invitation(&cfg, &store, args),
-        "establish-trust" => establish_trust(&cfg, &store, args),
-        "confirm-trust" => confirm_trust(&cfg, args),
+        "trust-invitation" => trust_invitation(&deployment, &store, args),
+        "establish-trust" => establish_trust(&deployment, &store, args),
+        "confirm-trust" => confirm_trust(&deployment, args),
         "prune-keys" => {
             report(&store.prune(args.days("join-days", 14)?, args.days("escrow-days", 400)?)?);
             Ok(())

@@ -22,10 +22,12 @@ pub struct Config {
     /// DNS domain.
     pub domain: String,
     /// LDAP base DN.
+    #[serde(default)]
     pub basedn: String,
     /// This server's FQDN.
     pub server: String,
     /// LDAPI URI.
+    #[serde(default)]
     pub ldap_uri: String,
     /// The daemon's principal.
     pub principal: String,
@@ -37,6 +39,7 @@ pub struct Config {
     #[serde(default)]
     pub gssproxy: bool,
     /// PEM file with the IPA CA chain.
+    #[serde(default)]
     pub ca_file: String,
     /// PEM file with the PKINIT trust anchors clients need (§4.3).
     #[serde(default = "default_pkinit_anchors_file")]
@@ -97,6 +100,45 @@ pub struct Config {
     /// older events can no longer be looked up or said to be about anyone.
     #[serde(default = "default_tlog_retention_months")]
     pub tlog_retention_months: u32,
+    /// Local KDC and systemd userdb instead of FreeIPA.
+    pub local: Option<Box<LocalConfig>>,
+}
+
+/// Single-host authorization policy.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalConfig {
+    /// UNIX group allowed to administer seals.
+    pub admin_group: Option<String>,
+    /// Exact Kerberos service principals allowed in addition to regular users.
+    pub services: Vec<String>,
+    /// Realm and group seal policy.
+    pub limits: kuipa_enroll::seal::Limits,
+    /// Helpdesk recovery policy.
+    pub recovery: Option<kuipa_enroll::seal::RecoverySettings>,
+}
+
+/// Only a validated configuration may start a daemon or manage its keys.
+pub struct Validated(Config);
+
+impl Validated {
+    /// The immutable, checked settings.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.0
+    }
+
+    /// Open an IPA-only operation.
+    ///
+    /// # Errors
+    ///
+    /// A local deployment or unusable LDAP credentials.
+    pub fn ldap(&self) -> Result<crate::directory::LdapDirectory, Error> {
+        if self.0.local.is_some() {
+            return Err("this operation requires FreeIPA".into());
+        }
+        crate::directory::LdapDirectory::new(&self.0)
+    }
 }
 
 fn default_tlog_head_interval() -> u64 {
@@ -239,8 +281,51 @@ impl Config {
     /// # Errors
     ///
     /// I/O or parse errors.
-    pub fn load(path: &str) -> Result<Self, Error> {
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    pub fn load(path: &str) -> Result<Validated, Error> {
+        serde_json::from_slice::<Self>(&std::fs::read(path)?)?.validate()
+    }
+
+    fn validate(mut self) -> Result<Validated, Error> {
+        if let Some(local) = &self.local {
+            if !self.ldap_uri.is_empty()
+                || !self.basedn.is_empty()
+                || !self.ca_file.is_empty()
+                || self.gssproxy
+                || !self.peers.is_empty()
+                || !self.peer_endpoints.is_empty()
+                || !self.trusts.is_empty()
+                || self.keys.is_some()
+                || self.kdc_proxy.is_some()
+                || self.sid.is_some()
+                || !self.anchor
+            {
+                return Err("local mode requires a standalone anchor without IPA settings".into());
+            }
+            if !self.listen.starts_with("unix:/")
+                || self.listen == default_listen()
+                || !self.key_dir.is_absolute()
+                || self.key_dir == default_key_dir()
+            {
+                return Err("local mode needs a separate absolute key_dir and unix:/socket".into());
+            }
+            self.discover_peers = false;
+            if self.principal != format!("ipa-ku/{}@{}", self.server, self.realm)
+                || self.service != format!("ipa-ku@{}", self.server)
+            {
+                return Err("local service principal does not match server and realm".into());
+            }
+            for service in &local.services {
+                let p: kuipa_enroll::keytab::Principal = service.parse()?;
+                if p.realm() != self.realm || p.components().len() != 2 || p.to_string() != *service
+                {
+                    return Err("expected a local service/host@REALM".into());
+                }
+            }
+            self.realm_info(vec![self.server.clone()], None)?;
+        } else if self.ldap_uri.is_empty() || self.basedn.is_empty() || self.ca_file.is_empty() {
+            return Err("FreeIPA requires ldap_uri, basedn and ca_file".into());
+        }
+        Ok(Validated(self))
     }
 
     /// The `keys` operation's handler table (§18.5), or `None` when the
@@ -286,6 +371,9 @@ impl Config {
         anchor: Option<Thumbprint>,
     ) -> Result<RealmInfo, Error> {
         let read = |path: &str| -> Result<Vec<Vec<u8>>, Error> {
+            if self.local.is_some() {
+                return Ok(Vec::new());
+            }
             let certs = synta_certificate::pem_to_der(&std::fs::read(path)?);
             if certs.is_empty() {
                 return Err(format!("no certificates in {path}").into());
@@ -333,6 +421,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_is_standalone() {
+        let cfg: Config = serde_json::from_str(r#"{
+            "realm":"LOCAL.TEST","domain":"local.test","server":"one.local.test",
+            "principal":"ipa-ku/one.local.test@LOCAL.TEST","service":"ipa-ku@one.local.test",
+            "keytab":"/etc/kuipa/local.keytab","key_dir":"/var/lib/kuipa-local",
+            "listen":"unix:/run/kuipa-local.sock","local":{"services":["host/one.local.test@LOCAL.TEST"]}
+        }"#).unwrap();
+        let checked = cfg.clone().validate().unwrap();
+        assert!(!checked.config().discover_peers);
+        let mut mixed = cfg.clone();
+        mixed.ldap_uri = "ldapi:///".into();
+        assert!(mixed.validate().is_err());
+        let mut tcp = cfg.clone();
+        tcp.listen = "localhost:8080".into();
+        assert!(tcp.validate().is_err());
+        let mut foreign = cfg;
+        foreign.local.as_mut().unwrap().services = vec!["host/one.local.test@OTHER.TEST".into()];
+        assert!(foreign.validate().is_err());
+    }
 
     fn trust(kdc_proxy: &str) -> Result<TrustedRealm, Error> {
         let anchor = Thumbprint::from_bytes([7; 32]);
