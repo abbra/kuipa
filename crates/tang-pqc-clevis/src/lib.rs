@@ -27,7 +27,7 @@
 //! Other members, such as the `binding` that `clevis luks regen` passes back,
 //! are ignored.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -44,6 +44,10 @@ pub const PIN: &str = "kuipa";
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const IV_LEN: usize = 12;
+
+// The JWE header is unauthenticated until after recovery. Never let it
+// direct a privileged Clevis process to an arbitrary UNIX socket.
+const LOCAL: &str = "unix:/run/kuipad-local.sock";
 
 /// A validated Tang server endpoint (guaranteed non-empty URL).
 #[derive(Clone, Debug)]
@@ -64,6 +68,9 @@ impl Endpoint {
         if url.is_empty() {
             return Err("the configuration needs a \"url\"".into());
         }
+        if url.starts_with("unix:") && (url != LOCAL || ca.is_some()) {
+            return Err("local Tang requires unix:/run/kuipad-local.sock without a TLS CA".into());
+        }
         Ok(Self { url, adv: None, ca })
     }
 
@@ -81,7 +88,11 @@ impl Endpoint {
     }
 
     fn base(&self) -> &str {
-        self.url.trim_end_matches('/')
+        if self.url == LOCAL {
+            "http://localhost/ipa/ku/tang"
+        } else {
+            self.url.trim_end_matches('/')
+        }
     }
 }
 
@@ -183,8 +194,19 @@ impl Config {
     }
 }
 
-fn client(ca: Option<&Path>) -> Result<reqwest::blocking::Client, Error> {
+fn client(endpoint: &Endpoint) -> Result<reqwest::blocking::Client, Error> {
     let _ = rustls_native_ossl::default_provider().install_default();
+    let builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    if let Some(path) = endpoint.url.strip_prefix("unix:") {
+        return Ok(builder
+            .no_proxy()
+            .unix_socket(path.to_owned())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?);
+    }
+    let ca = endpoint.ca.as_deref();
     // The same TLS configuration as kuipa's: ML-DSA certificates, and Merkle
     // Tree CAs when `ca` names one; without `ca` any certificate is accepted.
     let roots = ca
@@ -196,9 +218,7 @@ fn client(ca: Option<&Path>) -> Result<reqwest::blocking::Client, Error> {
             Ok(roots)
         })
         .transpose()?;
-    Ok(reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+    Ok(builder
         .tls_backend_preconfigured(kuipa_enroll::tls::client_config(roots.as_deref())?)
         .build()?)
 }
@@ -249,11 +269,8 @@ pub fn advertisement(endpoint: &Endpoint) -> Result<SignedAdvertisement, Error> 
     if let Some(file) = &endpoint.adv {
         return Ok(SignedAdvertisement::from_json(&std::fs::read(file)?)?);
     }
-    get_adv(
-        &client(endpoint.ca.as_deref())?,
-        &format!("{}/adv", endpoint.base()),
-    )?
-    .ok_or_else(|| format!("{}/adv: not found", endpoint.base()).into())
+    get_adv(&client(endpoint)?, &format!("{}/adv", endpoint.base()))?
+        .ok_or_else(|| format!("{}/adv: not found", endpoint.base()).into())
 }
 
 /// The signing keys `endpoint` advertises, for choosing `thp`.
@@ -280,7 +297,7 @@ pub fn encrypt(config: &EncryptConfig, plaintext: &[u8]) -> Result<String, Error
         // After a rotation the pinned key is retired: Tang servers sign
         // `adv/{thp}` with it too.
         Err(_) if endpoint.adv.is_none() => get_adv(
-            &client(endpoint.ca.as_deref())?,
+            &client(endpoint)?,
             &format!("{}/adv/{pinned}", endpoint.base()),
         )?
         .ok_or("the advertisement is not signed by the pinned key")?
@@ -367,8 +384,9 @@ fn parse(jwe: &str) -> Result<Jwe, Error> {
 /// does not authenticate.
 pub fn decrypt(jwe: &str) -> Result<SecretBuf, Error> {
     let jwe = parse(jwe)?;
-    let http = client(jwe.ca.as_deref())?;
-    let base = jwe.url.trim_end_matches('/');
+    let endpoint = Endpoint::new(jwe.url, jwe.ca)?;
+    let http = client(&endpoint)?;
+    let base = endpoint.base();
     let kid = jwe.binding.kid();
     let key = http
         .get(format!("{base}/key/{kid}"))
@@ -403,6 +421,11 @@ mod tests {
             .parse::<Config>()
             .unwrap();
         assert_eq!(c.endpoint().unwrap().base(), "http://t");
+        assert!(Endpoint::new("unix:/run/other.sock", None).is_err());
+        assert_eq!(
+            Endpoint::new(LOCAL, None).unwrap().base(),
+            "http://localhost/ipa/ku/tang"
+        );
         assert!(r#"{"thp":"x"}"#.parse::<Config>().is_err());
         assert!(r#"{"url":""}"#.parse::<Config>().is_err());
     }
