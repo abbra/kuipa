@@ -5,3 +5,5 @@
 
 /usr/libexec/kuipad			--	gen_context(system_u:object_r:kuipad_exec_t,s0)
 /var/lib/ipa/ku(/.*)?			gen_context(system_u:object_r:kuipad_var_lib_t,s0)
+/var/lib/kuipad-local(/.*)?		gen_context(system_u:object_r:kuipad_local_var_lib_t,s0)
+/etc/kuipa/kuipad-local\.(keytab|json) -- gen_context(system_u:object_r:kuipad_conf_t,s0)
