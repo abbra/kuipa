@@ -287,6 +287,69 @@ fn string_with_head(
 }
 
 #[test]
+fn local_client_checks_the_pinned_server_over_its_own_socket_without_an_ipa_ca() {
+    let root = root("local");
+    let socket = root.dir.join("ku.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut info = RealmInfo::new(REALM, "example.test", "", HOST);
+    info.servers.push(HOST.into());
+    let (anchor, server) = server::enroll_server(info, false, Vec::new(), 30);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let task = rt.spawn(async move {
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let app = App::new(server, Arc::new(Dir::default()));
+        let service = kuipad::http::local_router(app)
+            .into_make_service_with_connect_info::<kuipad::http::PeerUid>();
+        axum::serve(listener, service).await.unwrap();
+    });
+    let config = root.dir.join("client-config");
+    let state = root.dir.join("client-state");
+    let profile = serde_json::json!({
+        "realm": REALM,
+        "servers": [HOST],
+        "fqdn": HOST,
+        "endpoint": format!("unix:{}", socket.display()),
+    });
+    let config_file = config.join(REALM).join("realm.json");
+    let state_file = state.join(REALM).join("state.json");
+    for file in [&config_file, &state_file] {
+        kuipa_tools::paths::write_file(file, profile.to_string().as_bytes(), 0o600).unwrap();
+    }
+    let anchors = config.join(REALM).join("ku-anchors");
+    std::fs::write(&anchors, anchor.public().thumbprint().to_string()).unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kuipa"))
+            .args(args)
+            .env("KUIPA_ROOT", &root.dir)
+            .env("KUIPA_CONFIG_DIR", &config)
+            .env("KUIPA_STATE_DIR", &state)
+            .env("KUIPA_REALM", REALM)
+            .env("KUIPA_ENDPOINTS", format!("{HOST}=http://127.0.0.1:9"))
+            .output()
+            .unwrap()
+    };
+    let result = run(&["check", "--json"]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["servers"][0]["ok"], true);
+    assert!(report["kinit"].is_null());
+    assert!(
+        !run(&["status", "--client-realm", "UNKNOWN"])
+            .status
+            .success()
+    );
+    assert!(!run(&["leave"]).status.success());
+    assert!(config_file.exists() && state_file.exists());
+    let wrong = SigningKey::generate(SignatureAlg::MlDsa65).unwrap();
+    std::fs::write(anchors, wrong.public().thumbprint().to_string()).unwrap();
+    let result = run(&["--client-realm", REALM, "check", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["servers"][0]["ok"], false, "{result:?}");
+    task.abort();
+}
+
+#[test]
 fn head_pinned_client_enrolls_without_any_signature() {
     let anchor = SigningKey::generate(SignatureAlg::MlDsa65).unwrap();
     let (keys, info, mut delegation) = server_keys(&anchor, "ipa1.example.test");
