@@ -2041,9 +2041,15 @@ fn protect_other(
         (Contents::File, _, Some(k)) => absolute(k)?,
         (Contents::File, None, None) => paths.keytab(),
     };
-    let principal = Keytab::from_mit(&paths::read(&owner_keytab)?)?
-        .principal()
-        .clone();
+    let keytab_bytes;
+    let keytab = match contents {
+        Contents::Keytab => plain.as_ref(),
+        Contents::File => {
+            keytab_bytes = SecretBuf::new(paths::read(&owner_keytab)?);
+            keytab_bytes.as_ref()
+        }
+    };
+    let principal = Keytab::from_mit(keytab)?.principal().clone();
     if principal.realm() != state.realm {
         return Err(format!("{principal} is not of this host's realm {}", state.realm).into());
     }
@@ -2081,26 +2087,11 @@ fn protect_other(
         )
         .into());
     }
-    let item = if let Some(i) = existing {
-        state.protected[i].clone()
+    if let Some(i) = existing {
+        write_copy(paths, &state.protected[i], plain.as_ref())?;
     } else {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(&path)?;
-        let (mode, uid, gid) = (meta.mode() & 0o7777, meta.uid(), meta.gid());
-        let (principal, keytab) = (principal.to_string(), owner_keytab);
-        let path = path.clone();
-        Protected {
-            contents,
-            path,
-            principal,
-            keytab,
-            mode,
-            uid,
-            gid,
-        }
-    };
-    write_copy(paths, &item, plain.as_ref())?;
-    if existing.is_none() {
+        let item = protected_file(contents, &path, principal.to_string(), owner_keytab)?;
+        write_copy(paths, &item, plain.as_ref())?;
         paths::remove(&path)?;
         std::os::unix::fs::symlink(paths.run_copy(&path), &path)?;
         state.protected.push(item);
@@ -2117,6 +2108,25 @@ fn protect_other(
         "registered_by": registrar,
         "resealed": existing.is_some(),
     }))
+}
+
+fn protected_file(
+    contents: Contents,
+    path: &Path,
+    principal: String,
+    keytab: PathBuf,
+) -> Result<Protected, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path)?;
+    Ok(Protected {
+        contents,
+        path: path.to_owned(),
+        principal,
+        keytab,
+        mode: meta.mode() & 0o7777,
+        uid: meta.uid(),
+        gid: meta.gid(),
+    })
 }
 
 /// `kuipa unprotect`: back to a plain host keytab, or another keytab or
