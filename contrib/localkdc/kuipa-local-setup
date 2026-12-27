@@ -1,0 +1,72 @@
+#!/bin/bash
+# Bootstrap once, after lkdcctl setup. Never change the system default realm.
+set -euo pipefail
+umask 077
+if (( EUID != 0 || $# != 1 )) || [[ $1 != /* ]]; then
+    echo 'Usage (root): kuipa-local-setup /offline/keys.tar' >&2
+    exit 2
+fi
+backup=$1
+realm=$(</etc/localkdc/realm)
+host=$(hostname --short | tr '[:upper:]' '[:lower:]')
+[[ $realm =~ ^LOCALKDC\.[A-Fa-f0-9-]+$ && $host =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
+    echo 'Unexpected localkdc realm or hostname' >&2; exit 1;
+}
+server=$host.localkdc.site
+principal=ipa-ku/$server@$realm
+socket=unix:/run/kuipad-local.sock
+config=/etc/kuipa/kuipad-local.json
+keys=/var/lib/kuipad-local
+public=/etc/kuipa/realms/$realm
+state=/var/lib/kuipa/realms/$realm
+keytab=/etc/kuipa/kuipad-local.keytab
+for file in "$backup" "$config" "$keys" "$public" "$state" "$keytab"; do
+    if [[ -e $file || -L $file ]]; then
+        echo "Refusing to overwrite $file" >&2; exit 1
+    fi
+done
+work=$(mktemp -d /run/kuipa-setup.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+write_config() {
+    cat <<EOF
+{
+  "realm":"$realm", "server":"$server", "domain":"localkdc.site",
+  "principal":"$principal", "service":"ipa-ku@$server", "keytab":"$keytab",
+  "listen":"$socket", "key_dir":"$1", "local":{}
+}
+EOF
+}
+write_config "$work/keys" > "$work/config"
+anchor=$(/usr/libexec/kuipad generate-keys --config "$work/config")
+/usr/libexec/kuipad tang-keygen --config "$work/config"
+# Plaintext only in /run and on the administrator's offline medium.
+(set -C; tar -C "$work/keys" -cf - . > "$backup")
+if systemd-creds encrypt --with-key=tpm2 --name=kuipa-key "$work/keys/anchor.jwk" "$work/probe"; then
+    mkdir -p "$work/sealed/tang"
+    for key in "$work"/keys/{,tang/}*.jwk; do
+        systemd-creds encrypt --with-key=tpm2 --name=kuipa-key "$key" "$work/sealed/${key#"$work/keys/"}"
+    done
+    systemd-creds decrypt --name=kuipa-key --newline=no "$work/sealed/anchor.jwk" - | cmp - "$work/keys/anchor.jwk"
+    touch "$work/sealed/.tpm2"
+    source_keys=$work/sealed
+else
+    echo 'WARNING: cannot seal with the TPM; keeping private keys on disk' >&2
+    source_keys=$work/keys
+fi
+lkdcctl kadmin addprinc -randkey "$principal"
+lkdcctl kadmin ktadd -norandkey -k "$work/keytab" "$principal"
+install -d -m 0755 "$public"
+install -d -m 0700 "$state" "$keys"
+install -m 0600 "$work/keytab" "$keytab"
+cp -R "$source_keys/." "$keys/"
+write_config "$keys" > "$config"
+printf '{"realm":"%s","fqdn":"%s","servers":["%s"],"endpoint":"%s"}\n' \
+    "$realm" "$server" "$server" "$socket" > "$state/state.json"
+install -m 0644 "$state/state.json" "$public/realm.json"
+printf '%s\n' "$anchor" > "$public/ku-anchors"
+chmod 0644 "$public/ku-anchors"
+if command -v restorecon >/dev/null; then
+    restorecon -R "$keys" "$keytab" "$config" "$public" "$state"
+fi
+systemctl enable --now kuipad-local.socket
+printf 'Keep %s offline. Select this profile with KUIPA_REALM=%s\n' "$backup" "$realm"
