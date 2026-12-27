@@ -28,7 +28,7 @@ use tang_pqc::{
 };
 
 use crate::Error;
-use crate::keystore::{dir_files, read_private};
+use crate::keystore::{Protection, dir_files};
 
 /// The Tang key directory.
 pub struct TangKeys {
@@ -53,6 +53,10 @@ impl TangKeys {
         }
     }
 
+    fn key_dir(&self) -> &Path {
+        self.dir.parent().expect("tang is appended to key_dir")
+    }
+
     /// Every key file, and whether it is retired (`.` prefix).
     fn files(&self) -> Result<Vec<(String, bool)>, Error> {
         Ok(dir_files(&self.dir, "", "jwk")?
@@ -65,9 +69,10 @@ impl TangKeys {
     }
 
     fn load(&self) -> Result<Loaded, Error> {
+        let protection = Protection::at(self.key_dir())?;
         let mut keys = Loaded::default();
         for (name, retired) in self.files()? {
-            let bytes = read_private(&self.dir.join(&name))?;
+            let bytes = protection.read(&self.dir.join(&name))?;
             if let Ok(k) = SigningKey::from_jwk(bytes.as_ref()) {
                 if retired {
                     keys.retired_signing.push(k);
@@ -112,18 +117,21 @@ impl TangKeys {
         if self.files()?.iter().any(|(_, retired)| !retired) {
             return Err("Tang keys exist already (use tang-rotate)".into());
         }
+        self.create()
+    }
+
+    fn create(&self) -> Result<Thumbprint, Error> {
         fs::create_dir_all(&self.dir)?;
+        let protection = Protection::checked(self.key_dir())?;
         let signing = SigningKey::generate_preferred()?;
         let exchange = ExchangeKeyPair::generate_preferred()?;
         let thp = *signing.public().thumbprint();
-        crate::keystore::write_private(
-            &self.dir.join(format!("{thp}.jwk")),
-            signing.to_jwk()?.as_ref(),
-        )?;
-        crate::keystore::write_private(
-            &self.dir.join(format!("{}.jwk", exchange.public().kid())),
-            exchange.to_jwk()?.as_ref(),
-        )?;
+        let kid = *exchange.public().kid();
+        // Seal both before publishing either, so a TPM failure leaves the old pair active.
+        let signing = protection.prepare(signing.to_jwk()?)?;
+        let exchange = protection.prepare(exchange.to_jwk()?)?;
+        signing.write(&self.dir.join(format!("{thp}.jwk")))?;
+        exchange.write(&self.dir.join(format!("{kid}.jwk")))?;
         Ok(thp)
     }
 
@@ -136,12 +144,14 @@ impl TangKeys {
     ///
     /// I/O.
     pub fn rotate(&self) -> Result<Thumbprint, Error> {
-        for (name, retired) in self.files()? {
+        let previous = self.files()?;
+        let thp = self.create()?;
+        for (name, retired) in previous {
             if !retired {
                 fs::rename(self.dir.join(&name), self.dir.join(format!(".{name}")))?;
             }
         }
-        self.generate()
+        Ok(thp)
     }
 
     /// The server, or `None` without current keys.

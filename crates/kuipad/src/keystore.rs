@@ -16,6 +16,7 @@
 //! peers.state          the anchor exchange state (§4.2)
 //! tlog/                the transparency log and its index key (`ledger`)
 //! witness-<thp>.jwk    a witness whose cosignatures the log accepts
+//! .tpm2                private JWKs here and under tang/ are TPM2 credentials
 //! ```
 
 use std::fs;
@@ -32,11 +33,8 @@ use tang_pqc::{ExchangeKeyPair, SigningKey, Thumbprint, VerifyingKey};
 
 use crate::Error;
 
-/// Read a private key file into a wiping buffer: the bytes hold the seed,
-/// and must not linger in freed heap memory once the key is parsed.
-pub(crate) fn read_private(path: &Path) -> Result<native_ossl::util::SecretBuf, Error> {
-    Ok(native_ossl::util::SecretBuf::new(fs::read(path)?))
-}
+mod private;
+pub(crate) use private::Protection;
 
 /// The sorted names of the `*.<ext>` files in `dir` that start with
 /// `prefix`; none when the directory is missing.
@@ -46,10 +44,15 @@ pub(crate) fn dir_files(dir: &Path, prefix: &str, ext: &str) -> Result<Vec<Strin
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut names: Vec<String> = entries
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.starts_with(prefix) && Path::new(n).extension().is_some_and(|e| e == ext))
-        .collect();
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string()
+            && name.starts_with(prefix)
+            && Path::new(&name).extension().is_some_and(|e| e == ext)
+        {
+            names.push(name);
+        }
+    }
     names.sort();
     Ok(names)
 }
@@ -151,6 +154,17 @@ impl KeyStore {
         self.dir.join(name)
     }
 
+    /// Whether all private server and Tang keys have TPM2 credential headers.
+    /// Loading the keys also authenticates the credentials on this TPM.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors or keys inconsistent with the directory's `.tpm2` marker.
+    pub fn tpm_sealed(&self) -> Result<bool, Error> {
+        Ok(Protection::checked(&self.dir)? == Protection::Tpm2
+            && self.path("signing.jwk").try_exists()?)
+    }
+
     /// Load the server's keys.
     ///
     /// Private key files are read into wiping buffers, so the seed does
@@ -160,11 +174,12 @@ impl KeyStore {
     ///
     /// I/O or a malformed key.
     pub fn load(&self) -> Result<ServerKeys, Error> {
-        let signing = SigningKey::from_jwk(read_private(&self.path("signing.jwk"))?.as_ref())?;
+        let protection = Protection::at(&self.dir)?;
+        let signing = SigningKey::from_jwk(protection.read(&self.path("signing.jwk"))?.as_ref())?;
         let mut keys = ServerKeys::new(signing);
         for name in self.names()? {
             if let Some((role, retired)) = Role::of(&name) {
-                let key = ExchangeKeyPair::from_jwk(read_private(&self.path(&name))?.as_ref())?;
+                let key = ExchangeKeyPair::from_jwk(protection.read(&self.path(&name))?.as_ref())?;
                 match (retired, role) {
                     (true, _) => keys.retired.push(key),
                     (false, Role::Join) => keys.join.push(key),
@@ -249,12 +264,14 @@ impl KeyStore {
         if self.path("signing.jwk").exists() || self.path("anchor.jwk").exists() {
             return Err("keys already exist".into());
         }
+        let protection = Protection::checked(&self.dir)?;
         let anchor = SigningKey::generate_preferred()?;
-        write_private(&self.path("anchor.jwk"), anchor.to_jwk()?.as_ref())?;
-        let signing = SigningKey::generate_preferred()?;
-        write_private(&self.path("signing.jwk"), signing.to_jwk()?.as_ref())?;
+        protection
+            .prepare(anchor.to_jwk()?)?
+            .write(&self.path("anchor.jwk"))?;
+        self.create_signing(protection)?;
         for role in Role::ALL {
-            self.create(role)?;
+            self.create(protection, role)?;
         }
         Ok(anchor)
     }
@@ -263,11 +280,20 @@ impl KeyStore {
         dir_files(&self.dir, "", "jwk")
     }
 
+    fn create_signing(&self, protection: Protection) -> Result<(), Error> {
+        let signing = SigningKey::generate_preferred()?;
+        protection
+            .prepare(signing.to_jwk()?)?
+            .write(&self.path("signing.jwk"))
+    }
+
     /// Create a key for `role`; returns its file name.
-    fn create(&self, role: Role) -> Result<String, Error> {
+    fn create(&self, protection: Protection, role: Role) -> Result<String, Error> {
         let key = ExchangeKeyPair::generate_preferred()?;
         let name = format!("{}-{}.jwk", role.name(), key.public().kid());
-        write_private(&self.path(&name), key.to_jwk()?.as_ref())?;
+        protection
+            .prepare(key.to_jwk()?)?
+            .write(&self.path(&name))?;
         Ok(name)
     }
 
@@ -282,9 +308,10 @@ impl KeyStore {
     /// I/O errors, or a key the system crypto policy disables.
     pub fn rotate(&self, which: Rotation) -> Result<Changes, Error> {
         let mut changes = Changes::default();
+        let protection = Protection::checked(&self.dir)?;
         let current = self.names()?;
         for role in which.roles {
-            changes.created.push(self.create(role)?);
+            changes.created.push(self.create(protection, role)?);
             let prefix = format!("{}-", role.name());
             for name in current.iter().filter(|n| n.starts_with(&prefix)) {
                 let retired = format!(".{name}");
@@ -297,8 +324,7 @@ impl KeyStore {
             }
         }
         if which.signing {
-            let signing = SigningKey::generate_preferred()?;
-            write_private(&self.path("signing.jwk"), signing.to_jwk()?.as_ref())?;
+            self.create_signing(protection)?;
             changes.created.push("signing.jwk".into());
         }
         Ok(changes)
@@ -360,8 +386,10 @@ impl KeyStore {
         realm: &str,
         validity: Duration,
     ) -> Result<(Thumbprint, Thumbprint), Error> {
+        let protection = Protection::checked(&self.dir)?;
         let old = self.anchor()?;
         let new = SigningKey::generate_preferred()?;
+        let replacement = protection.prepare(new.to_jwk()?)?;
         let now = tang_pqc::now();
         let succession = SignedSuccession::issue(
             &old,
@@ -375,7 +403,7 @@ impl KeyStore {
             &self.path(&format!("succession-{old}.json")),
             serde_json::to_string(&succession)?.as_bytes(),
         )?;
-        write_private(&self.path("anchor.jwk"), new.to_jwk()?.as_ref())?;
+        replacement.write(&self.path("anchor.jwk"))?;
         Ok((old, *new.public().thumbprint()))
     }
 
@@ -398,7 +426,9 @@ impl KeyStore {
     /// I/O errors or a malformed key.
     pub fn anchor(&self) -> Result<SigningKey, Error> {
         Ok(SigningKey::from_jwk(
-            read_private(&self.path("anchor.jwk"))?.as_ref(),
+            Protection::at(&self.dir)?
+                .read(&self.path("anchor.jwk"))?
+                .as_ref(),
         )?)
     }
 
@@ -480,6 +510,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sealed_key_lifecycle() {
+        use crate::tang::TangKeys;
+        use std::process::Command;
+
+        // Isolate the fixture's PATH and TPM id from other tests in this process.
+        let Some(dir) = std::env::var_os("KUIPA_KEYSTORE_TEST_CHILD") else {
+            let dir = std::env::temp_dir().join(format!("kuipa-tpm-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let fake =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../kuipa-tools/tests/data/fake-tpm");
+            assert!(fake.join("systemd-creds").is_file());
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "keystore::tests::sealed_key_lifecycle"])
+                .env("KUIPA_KEYSTORE_TEST_CHILD", &dir)
+                .env("KUIPA_FAKE_TPM", dir.join("id"))
+                .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+                .status()
+                .unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let id = dir.join("id");
+        let marker = dir.join(".tpm2");
+        fs::write(&id, "one").unwrap();
+        fs::write(&marker, []).unwrap();
+        let store = KeyStore::new(&dir);
+        let tang = TangKeys::new(&dir);
+        let anchor = store.generate().unwrap();
+        let old_pin = tang.generate().unwrap();
+        let public = anchor.public().to_jwk_json();
+        store.add_witness_key(public.as_bytes()).unwrap();
+        assert_eq!(
+            store.witness_keys().unwrap()[0].thumbprint(),
+            anchor.public().thumbprint()
+        );
+        let keys = store.load().unwrap();
+        let old_join = keys.join[0].public().kid();
+        let rotate = Rotation {
+            roles: Role::ALL.to_vec(),
+            signing: true,
+        };
+        store.rotate(rotate.clone()).unwrap();
+        let (_, new) = store
+            .rotate_anchor("R", Duration::from_secs(86400))
+            .unwrap();
+        let pin = tang.rotate().unwrap();
+        assert!(store.tpm_sealed().unwrap());
+        assert_eq!(store.anchor().unwrap().public().thumbprint(), &new);
+        assert!(store.load().unwrap().join_key(old_join).is_some());
+        assert_eq!(tang.thumbprints().unwrap(), [pin]);
+
+        fs::write(&id, "two").unwrap();
+        assert!(store.load().is_err());
+        assert!(tang.server().is_err());
+        fs::remove_file(&id).unwrap();
+        assert!(tang.rotate().is_err());
+        fs::write(&id, "one").unwrap();
+        assert_eq!(tang.thumbprints().unwrap(), [pin]);
+
+        fs::remove_file(&marker).unwrap();
+        assert!(
+            store.rotate(rotate).is_err(),
+            "never downgrade to plaintext"
+        );
+        fs::write(&marker, []).unwrap();
+        let retired_join = dir.join(format!(".join-{old_join}.jwk"));
+        let sealed = fs::read(&retired_join).unwrap();
+        // A systemd host-key credential is encrypted but not TPM-bound.
+        fs::write(&retired_join, b"Whxqht+dQJax1aZeCGLxmg==").unwrap();
+        assert!(store.tpm_sealed().is_err(), "mixed server keys");
+        assert!(store.load().is_err());
+        fs::write(retired_join, sealed).unwrap();
+        let retired = dir.join(format!("tang/.{old_pin}.jwk"));
+        fs::write(retired, anchor.to_jwk().unwrap().as_ref()).unwrap();
+        assert!(store.tpm_sealed().is_err(), "mixed Tang keys");
+        assert!(tang.server().is_err());
+    }
+
+    #[test]
     fn rotate_anchor_leaves_a_succession() {
         let dir = std::env::temp_dir().join(format!("kuipa-keystore-rot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -524,6 +635,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let store = KeyStore::new(&dir);
         let anchor = store.generate().unwrap();
+        assert!(!store.tpm_sealed().unwrap());
         let keys = store.load().unwrap();
         assert_eq!((keys.join.len(), keys.escrow.len()), (1, 1));
         assert_eq!(
