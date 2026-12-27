@@ -3,6 +3,7 @@
 //! All paths hang off a root (`KUIPA_ROOT`, default `/`) so the tools can
 //! be exercised without touching the system.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
@@ -17,41 +18,147 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug)]
 pub struct Paths {
     root: PathBuf,
+    local: Option<RealmPaths>,
+}
+
+#[derive(Clone, Debug)]
+struct RealmPaths {
+    config: PathBuf,
+    state: PathBuf,
+    server: LocalServer,
+}
+
+/// A local realm and the sole server reachable through its Unix socket.
+/// Only a validated, explicitly selected client profile constructs one.
+#[derive(Clone, Debug)]
+pub struct LocalServer {
+    pub(crate) public: PublicState,
+    pub(crate) endpoint: String,
 }
 
 impl Paths {
-    /// Paths under `KUIPA_ROOT`, or `/`.
+    /// Select `realm` or `$KUIPA_REALM`, otherwise the system IPA client.
+    /// The local profile roots default to `/etc/kuipa/realms` and
+    /// `/var/lib/kuipa/realms` below `$KUIPA_ROOT`.
+    ///
+    /// # Errors
+    ///
+    /// The requested realm is unsafe, missing or misconfigured.
+    pub fn from_env(realm: Option<&str>) -> Result<Self, Error> {
+        let paths = Self::new(std::env::var_os("KUIPA_ROOT").unwrap_or_else(|| "/".into()));
+        let selected = std::env::var_os("KUIPA_REALM");
+        let Some(name) = realm.map(std::ffi::OsStr::new).or(selected.as_deref()) else {
+            return Ok(paths);
+        };
+        let realm = name.to_str().ok_or("non-UTF-8 client realm")?;
+        let config = std::env::var_os("KUIPA_CONFIG_DIR")
+            .map_or_else(|| paths.at("etc/kuipa/realms"), PathBuf::from);
+        let state = std::env::var_os("KUIPA_STATE_DIR")
+            .map_or_else(|| paths.at("var/lib/kuipa/realms"), PathBuf::from);
+        paths.select(realm, &config, &state)
+    }
+
+    fn select(mut self, realm: &str, config: &Path, state: &Path) -> Result<Self, Error> {
+        use kuipa_enroll::realm::is_safe_name;
+
+        #[derive(Deserialize)]
+        struct Profile {
+            #[serde(flatten)]
+            public: PublicState,
+            endpoint: String,
+        }
+
+        if !is_safe_name(realm) {
+            return Err(format!("invalid client realm {realm:?}").into());
+        }
+        let config = config.join(realm);
+        let file = config.join("realm.json");
+        let Profile { public, endpoint } = serde_json::from_slice(&read(&file)?)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        if public.realm != realm
+            || !is_safe_name(&public.fqdn)
+            || !matches!(public.servers.as_slice(), [name] if is_safe_name(name))
+            || !endpoint.starts_with("unix:/")
+        {
+            return Err(format!(
+                "{}: expected realm {realm}, one server and an absolute unix: endpoint",
+                file.display()
+            )
+            .into());
+        }
+        self.local = Some(RealmPaths {
+            config,
+            state: state.join(realm),
+            server: LocalServer { public, endpoint },
+        });
+        Ok(self)
+    }
+
+    /// The selected local realm, or `None` for the system IPA client.
     #[must_use]
-    pub fn from_env() -> Self {
-        Self::new(std::env::var_os("KUIPA_ROOT").map_or_else(|| PathBuf::from("/"), PathBuf::from))
+    pub fn local_realm(&self) -> Option<&str> {
+        self.local_server().map(|s| s.public.realm.as_str())
+    }
+
+    pub(crate) fn local_server(&self) -> Option<&LocalServer> {
+        self.local.as_ref().map(|l| &l.server)
+    }
+
+    pub(crate) fn check_sealed_realm(&self, realm: &str) -> Result<(), Error> {
+        if let Some(selected) = self.local_realm()
+            && selected != realm
+        {
+            return Err(format!("sealed for realm {realm}, not {selected}").into());
+        }
+        Ok(())
     }
 
     /// Paths under `root`.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            local: None,
+        }
     }
 
     fn at(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
 
+    fn config(&self, file: &str) -> PathBuf {
+        match &self.local {
+            Some(local) => local.config.join(file),
+            None => self.at("etc/ipa").join(file),
+        }
+    }
+
+    fn runtime(&self) -> PathBuf {
+        match self.local_realm() {
+            Some(realm) => self.at("run/kuipa/realms").join(realm),
+            None => self.at("run/ipa"),
+        }
+    }
+
     /// `/etc/krb5.keytab`.
     #[must_use]
     pub fn keytab(&self) -> PathBuf {
-        self.at("etc/krb5.keytab")
+        match &self.local {
+            Some(local) => local.config.join("krb5.keytab"),
+            None => self.at("etc/krb5.keytab"),
+        }
     }
 
     /// `/run/ipa/krb5.keytab`: the unsealed keytab in file mode (§7.3).
     #[must_use]
     pub fn run_keytab(&self) -> PathBuf {
-        self.at("run/ipa/krb5.keytab")
+        self.runtime().join("krb5.keytab")
     }
 
     /// `/etc/ipa/krb5.keytab.sealed`.
     #[must_use]
     pub fn sealed(&self) -> PathBuf {
-        self.at("etc/ipa/krb5.keytab.sealed")
+        self.config("krb5.keytab.sealed")
     }
 
     /// `/run/ipa/kuipa/<escaped path>`: the unsealed copy of a protected
@@ -72,20 +179,20 @@ impl Paths {
                 }
             }
         }
-        self.at("run/ipa/kuipa").join(name)
+        self.runtime().join("kuipa").join(name)
     }
 
     /// `/etc/ipa/ca.crt`.
     #[must_use]
     pub fn ca(&self) -> PathBuf {
-        self.at("etc/ipa/ca.crt")
+        self.config("ca.crt")
     }
 
     /// `/etc/ipa/ku-anchors`: one thumbprint per line, optionally followed
     /// by its expiry in Unix seconds (pre-provisioned pins).
     #[must_use]
     pub fn anchors(&self) -> PathBuf {
-        self.at("etc/ipa/ku-anchors")
+        self.config("ku-anchors")
     }
 
     /// `/etc/ipa/ku-witnesses.json`: the transparency-log witnesses this
@@ -93,11 +200,14 @@ impl Paths {
     /// (`kuipa tlog witnesses`); world-readable, like the anchors.
     #[must_use]
     pub fn witnesses(&self) -> PathBuf {
-        self.at("etc/ipa/ku-witnesses.json")
+        self.config("ku-witnesses.json")
     }
 
     fn state_dir(&self) -> PathBuf {
-        self.at("var/lib/ipa-client/ku")
+        match &self.local {
+            Some(local) => local.state.clone(),
+            None => self.at("var/lib/ipa-client/ku"),
+        }
     }
 
     /// The host's own kuipa data directory for `kuipa escrow`: the seal
@@ -123,7 +233,10 @@ impl Paths {
     /// `/etc/ipa/ku/realm.json`: public realm, hostname and servers.
     #[must_use]
     pub(crate) fn public_state(&self) -> PathBuf {
-        self.at("etc/ipa/ku/realm.json")
+        match &self.local {
+            Some(local) => local.config.join("realm.json"),
+            None => self.at("etc/ipa/ku/realm.json"),
+        }
     }
 
     /// PKINIT anchors from the realm (PEM), for anonymous PKINIT armour.
@@ -170,7 +283,7 @@ impl Paths {
     }
 
     fn trust_anchor_dir(&self) -> PathBuf {
-        self.at("etc/ipa/ku-anchors.d")
+        self.config("ku-anchors.d")
     }
 
     /// `/etc/ipa/ku-anchors.d/<REALM>`: the anchors pinned for a trusted
@@ -393,10 +506,13 @@ impl PublicState {
     /// # Errors
     ///
     /// "not enrolled" when missing, or a parse error.
-    pub fn load(paths: &Paths) -> Result<Self, Error> {
+    pub fn load(paths: &Paths) -> Result<Cow<'_, Self>, Error> {
+        if let Some(server) = paths.local_server() {
+            return Ok(Cow::Borrowed(&server.public));
+        }
         let bytes = fs::read(paths.public_state())
             .map_err(|_| "this host is not enrolled with kuipa (no realm.json)")?;
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(Cow::Owned(serde_json::from_slice(&bytes)?))
     }
 }
 
@@ -426,7 +542,24 @@ impl State {
     pub fn load(paths: &Paths) -> Result<Self, Error> {
         let bytes = fs::read(paths.state())
             .map_err(|_| "this host is not enrolled with kuipa (no state file)")?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let state: Self = serde_json::from_slice(&bytes)?;
+        state.check_profile(paths)?;
+        Ok(state)
+    }
+
+    fn check_profile(&self, paths: &Paths) -> Result<(), Error> {
+        if let Some(server) = paths.local_server()
+            && (self.realm != server.public.realm
+                || self.fqdn != server.public.fqdn
+                || self.servers != server.public.servers)
+        {
+            return Err(format!(
+                "{} does not match the selected client realm",
+                paths.state().display()
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Store.
@@ -439,11 +572,17 @@ impl State {
     ///
     /// Never: the state holds only strings and plain JSON types.
     pub fn store(&self, paths: &Paths) -> Result<(), Error> {
+        self.check_profile(paths)?;
         write_file(
             &paths.state(),
             &serde_json::to_vec_pretty(self).expect("serialisable"),
             0o600,
         )?;
+        // The local realm.json is administrator-provisioned configuration,
+        // not a projection: a protection update must not erase the socket.
+        if paths.local.is_some() {
+            return Ok(());
+        }
         let public = PublicState {
             realm: self.realm.clone(),
             fqdn: self.fqdn.clone(),
@@ -1061,6 +1200,63 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pq-anchors");
         (dir, path)
+    }
+
+    #[test]
+    fn local_profiles_keep_their_socket_and_do_not_mix_state() {
+        let (dir, _) = scratch_anchors("profiles");
+        let config = dir.join("config");
+        let state = dir.join("state");
+        let select = |realm: &str| Paths::new(&dir).select(realm, &config, &state);
+        let provision = |realm: &str| {
+            let client = State {
+                realm: realm.into(),
+                fqdn: "host.test".into(),
+                servers: vec!["host.test".into()],
+                ..State::default()
+            };
+            let mut profile = serde_json::to_value(&client).unwrap();
+            profile["endpoint"] = format!("unix:/run/{realm}.sock").into();
+            let file = config.join(realm).join("realm.json");
+            write_file(&file, &serde_json::to_vec(&profile).unwrap(), 0o644).unwrap();
+            let paths = select(realm).unwrap();
+            client.store(&paths).unwrap();
+            select(realm).unwrap()
+        };
+        let a = provision("LOCAL.A");
+        let b = provision("LOCAL.B");
+        let ipa = Paths::new(&dir);
+        assert!(State::load(&a).unwrap().store(&b).is_err());
+        assert_eq!(State::load(&b).unwrap().realm, "LOCAL.B");
+        assert!(!ipa.state().exists());
+        assert_ne!(a.anchors(), b.anchors());
+        assert_ne!(a.witnesses(), ipa.witnesses());
+        assert_ne!(a.escrow_dir(), b.escrow_dir());
+        assert_ne!(
+            a.run_copy(Path::new("/file")),
+            b.run_copy(Path::new("/file"))
+        );
+        assert!(a.check_sealed_realm("LOCAL.B").is_err());
+        let trust = crate::flows::host_trust(&a).unwrap();
+        assert_eq!(
+            trust.gss_target("host.test").unwrap(),
+            "ipa-ku/host.test@LOCAL.A"
+        );
+        assert!(trust.gss_target("foreign.test").is_err());
+        assert!(crate::net::Endpoint::new("foreign.test", &trust).is_err());
+        assert_eq!(a.local_server().unwrap().endpoint, "unix:/run/LOCAL.A.sock");
+
+        let bad = config.join("LOCAL.A/realm.json");
+        fs::copy(b.public_state(), &bad).unwrap();
+        assert!(select("LOCAL.A").is_err());
+        let mut profile = serde_json::to_value(State::load(&a).unwrap()).unwrap();
+        for endpoint in ["https://host.test", "unix:relative.sock"] {
+            profile["endpoint"] = endpoint.into();
+            fs::write(&bad, serde_json::to_vec(&profile).unwrap()).unwrap();
+            assert!(select("LOCAL.A").is_err());
+        }
+        assert!(select("../LOCAL.B").is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -168,10 +168,11 @@ pub fn pass(
     anchors: &[Thumbprint],
     state: &Path,
 ) -> Result<Value, Error> {
+    let paths = Paths::from_env(None)?;
     let mut cosigned = read_state(state)?;
     let mut rows = Vec::new();
     for server in servers {
-        let row = match one(key, server, anchors, &mut cosigned) {
+        let row = match one(&paths, key, server, anchors, &mut cosigned) {
             Ok(row) => row,
             Err(e) => json!({ "server": server, "state": format!("skipped: {e}") }),
         };
@@ -182,14 +183,15 @@ pub fn pass(
 }
 
 fn one(
+    paths: &Paths,
     key: &SigningKey,
     server: &str,
     anchors: &[Thumbprint],
     cosigned: &mut BTreeMap<String, Cosigned>,
 ) -> Result<Value, Error> {
-    let endpoint = Endpoint::new(server, &Trust::FirstContact)?;
+    let endpoint = Endpoint::new(server, &Trust::public(paths))?;
     let policy = Policy::from_system()?;
-    let (log, log_key) = crate::audit::advertised_log(&endpoint, anchors, &policy)?;
+    let (log, log_key) = crate::audit::advertised_log(paths, &endpoint, anchors, &policy)?;
     let id = log.to_string();
     let row = |state: &str, size: u64| json!({ "server": server, "log": id, "state": state, "size": size });
     let Some(mut head) = endpoint.tlog_head(&log)? else {

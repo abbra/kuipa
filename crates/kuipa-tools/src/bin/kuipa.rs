@@ -120,7 +120,7 @@ use serde_json::Value;
 
 #[derive(Parser)]
 #[command(
-    about = "Manage this host's post-quantum identity in an IPA realm.",
+    about = "Manage this host's post-quantum identity and seals in an IPA or local realm.",
     after_help = "Secrets are never taken from the command line: the enrollment \
 string comes from --enrollment-file, $KUIPA_ENROLLMENT_FILE or standard input, the \
 password from --password-file or standard input; on a terminal each is prompted for. \
@@ -131,6 +131,10 @@ Exit status: 0 success, 75 retry later, 1 needs an administrator or another erro
 2 usage."
 )]
 struct Cli {
+    /// Select a local client realm (default: `$KUIPA_REALM`, else IPA).
+    /// `$KUIPA_CONFIG_DIR` and `$KUIPA_STATE_DIR` override the realm roots.
+    #[arg(long, global = true, value_name = "REALM")]
+    client_realm: Option<String>,
     /// Print the result as one JSON object instead of text.
     #[arg(long, global = true)]
     json: bool,
@@ -1706,27 +1710,26 @@ fn enroll_online_from_args(args: &Args, paths: &Paths) -> Result<Value, Error> {
     )
 }
 
-fn run(args: &Args) -> Result<Value, Error> {
-    let paths = Paths::from_env();
+fn run(args: &Args, paths: &Paths) -> Result<Value, Error> {
     match args.command.as_str() {
         "prepare" => {
             let fqdn = args
                 .option("hostname")
                 .map_or_else(flows::hostname, |h| Ok(h.to_owned()))?;
-            flows::prepare(&paths, args.flag("new"), args.tpm(), &fqdn)
+            flows::prepare(paths, args.flag("new"), args.tpm(), &fqdn)
         }
         "enroll" => {
             if let Some(bundle) = args.option("bundle") {
                 let string = args.optional_string()?;
                 flows::enroll_bundle(
-                    &paths,
+                    paths,
                     &kuipa_tools::paths::read(bundle)?,
                     string.as_ref(),
                     args.flag("insecure-signed-only"),
                     args.option("hostname"),
                 )
             } else {
-                enroll_online_from_args(args, &paths)
+                enroll_online_from_args(args, paths)
             }
         }
         "voucher-key" => {
@@ -1736,12 +1739,12 @@ fn run(args: &Args) -> Result<Value, Error> {
         }
         "adopt" => {
             let deployment = args.deployment()?;
-            let (pins, _) = args.pins(&paths, false)?;
+            let (pins, _) = args.pins(paths, false)?;
             let fqdn = args
                 .option("hostname")
                 .map_or_else(flows::hostname, |h| Ok(h.to_owned()))?;
             flows::adopt(
-                &paths,
+                paths,
                 &pins.realm,
                 &pins.windows.anchors,
                 &pins.windows.heads,
@@ -1766,7 +1769,7 @@ fn run(args: &Args) -> Result<Value, Error> {
                     Ok(value)
                 }
             } else {
-                let (pins, _) = args.pins(&paths, false)?;
+                let (pins, _) = args.pins(paths, false)?;
                 flows::realm_info(
                     &pins.realm,
                     &pins.windows.anchors,
@@ -1776,14 +1779,14 @@ fn run(args: &Args) -> Result<Value, Error> {
                 )
             }
         }
-        "complete" => flows::complete(&paths),
-        "rotate-keys" => flows::rotate_keys(&paths, None),
-        "protect" => flows::protect(&paths, &args.protect_target(), args.tpm()),
-        "unprotect" => flows::unprotect(&paths, &args.protect_target()),
-        "trusted-realms" => flows::trusted_realms(&paths),
+        "complete" => flows::complete(paths),
+        "rotate-keys" => flows::rotate_keys(paths, None),
+        "protect" => flows::protect(paths, &args.protect_target(), args.tpm()),
+        "unprotect" => flows::unprotect(paths, &args.protect_target()),
+        "trusted-realms" => flows::trusted_realms(paths),
         "advertisement" => {
             let deployment = args.deployment()?;
-            let (pins, _) = args.pins(&paths, false)?;
+            let (pins, _) = args.pins(paths, false)?;
             Ok(flows::advertisements(
                 &pins.realm,
                 &pins.windows.anchors,
@@ -1791,9 +1794,9 @@ fn run(args: &Args) -> Result<Value, Error> {
                 &deployment,
             ))
         }
-        "status" => flows::status(&paths),
-        "check" => flows::check(&paths, &args.all("server")),
-        "leave" => flows::leave(&paths),
+        "status" => flows::status(paths),
+        "check" => flows::check(paths, &args.all("server")),
+        "leave" => flows::leave(paths),
         other => Err(format!("unknown command {other:?}").into()),
     }
 }
@@ -2343,7 +2346,12 @@ fn render_status(value: &Value, paths: &Paths) {
     let mut rows = Rows::default();
     identity_rows(&mut rows, value);
     rows.field("realm", &value["realm"]);
-    rows.field("IPA servers", &value["servers"]);
+    if paths.local_realm().is_some() {
+        rows.field("local server", &value["servers"]);
+        rows.field("endpoint", &value["endpoint"]);
+    } else {
+        rows.field("IPA servers", &value["servers"]);
+    }
     rows.field("anchors pinned here", &value["anchors"]);
     // The pinned windows (DESIGN-claim-logs.md §1): what each head
     // covers, and whether the pin is frozen (§2).
@@ -2389,10 +2397,12 @@ fn render_status(value: &Value, paths: &Paths) {
                 .collect(),
         ),
     );
-    rows.path("keytab", &paths.keytab());
-    rows.path("krb5.conf fallback", &paths.krb5_conf());
-    rows.path("IPA CA", &paths.ca());
-    rows.path("PKINIT anchors", &paths.pkinit_anchors());
+    if paths.local_realm().is_none() {
+        rows.path("keytab", &paths.keytab());
+        rows.path("krb5.conf fallback", &paths.krb5_conf());
+        rows.path("IPA CA", &paths.ca());
+        rows.path("PKINIT anchors", &paths.pkinit_anchors());
+    }
     rows.path("pinned anchors", &paths.anchors());
     let allowed: Vec<&str> = value["policy"]
         .as_object()
@@ -2435,16 +2445,11 @@ fn render_check(value: &Value, paths: &Paths) {
         );
         health.print();
     }
-    let mut host = Rows::indented(2);
-    host.row(
-        "a ticket with the host keys",
-        if value["kinit"].as_bool().unwrap_or(false) {
-            "yes".to_string()
-        } else {
-            "no".to_string()
-        },
-    );
-    host.print();
+    if let Some(ok) = value["kinit"].as_bool() {
+        let mut host = Rows::indented(2);
+        host.row("a ticket with the host keys", if ok { "yes" } else { "no" });
+        host.print();
+    }
     println!("  problems:");
     let problems = list(&value["problems"]);
     if problems.is_empty() {
@@ -2559,13 +2564,17 @@ fn list(value: &Value) -> Vec<&Value> {
 /// A passphrase from `file`, or asked for on the terminal (twice when
 /// `confirm`).  For a host whose device key a passkey wraps, the security
 /// key's PIN, which may be empty.
-fn passphrase(file: Option<&str>, confirm: bool) -> Result<SecretBuf, Error> {
+fn passphrase(
+    user: &kuipa_tools::seal::UserPaths,
+    file: Option<&str>,
+    confirm: bool,
+) -> Result<SecretBuf, Error> {
     // A TPM device has no passphrase: it is the unattended "this machine"
     // factor, and the policy adds `ticket` or `passkey` for a human.
-    if kuipa_tools::seal::UserPaths::from_env().is_ok_and(|u| u.tpm_device()) {
+    if user.tpm_device() {
         return Ok(SecretBuf::with_len(0));
     }
-    if kuipa_tools::seal::UserPaths::from_env().is_ok_and(|u| u.passkey_device()) {
+    if user.passkey_device() {
         return security_key_pin(file, "security key PIN (empty if none)");
     }
     let value = secret(file, "device key passphrase or token PIN", confirm)?
@@ -2747,7 +2756,7 @@ fn run_backup(paths: &Paths, action: &BackupAction) -> Result<Value, Error> {
 fn run_tlog(paths: &Paths, action: &TlogAction) -> Result<Value, Error> {
     match action {
         TlogAction::Watch { seal } => {
-            let user = kuipa_tools::seal::UserPaths::from_env()?;
+            let user = kuipa_tools::seal::UserPaths::from_env(paths)?;
             kuipa_tools::seal::SealClient::new(paths, &user, None).watch(seal)
         }
         TlogAction::Witnesses {
@@ -2792,8 +2801,9 @@ fn run_open(
     };
     let target = kuipa_tools::output::Output::check(out, *force)?;
     let bytes = kuipa_tools::paths::read(sealed)?;
-    let pass = kuipa_tools::seal::SealClient::needs_secret(&bytes)
-        .then(|| passphrase(pw.passphrase_file.as_deref(), false))
+    let pass = client
+        .needs_secret(&bytes)
+        .then(|| passphrase(user, pw.passphrase_file.as_deref(), false))
         .transpose()?;
     let needs_passkey = client.needs_passkey(&bytes);
     let client = with_passkey_pin(client, user, needs_passkey, passkey_pin_file.as_deref())?;
@@ -2890,6 +2900,7 @@ fn recovery_passphrase(file: Option<&str>, weak: bool, none: bool) -> Result<Sec
 /// `kuipa seal recovery-shards …`.
 fn run_recovery_shards(
     client: &kuipa_tools::seal::SealClient<'_>,
+    user: &kuipa_tools::seal::UserPaths,
     action: &RecoveryShardsAction,
 ) -> Result<Value, Error> {
     match action {
@@ -2905,7 +2916,7 @@ fn run_recovery_shards(
             let recovery = recovery.read()?;
             // The device key keeps its own passphrase: the recovery
             // passphrase only hides the seed (DESIGN-recovery.md §2.1).
-            let device = passphrase(pw.passphrase_file.as_deref(), false)?;
+            let device = passphrase(user, pw.passphrase_file.as_deref(), false)?;
             client.recovery_shards(recovery.as_ref(), device.as_ref(), *threshold, *shares)
         }
         RecoveryShardsAction::Check { recovery_file } => {
@@ -2913,8 +2924,9 @@ fn run_recovery_shards(
             let pass = recovery_passphrase(recovery_file.as_deref(), true, true)?;
             client.recovery_shards_check(&words, pass.as_ref())
         }
-        RecoveryShardsAction::Enroll { pw } => client
-            .recovery_shards_enroll(passphrase(pw.passphrase_file.as_deref(), false)?.as_ref()),
+        RecoveryShardsAction::Enroll { pw } => client.recovery_shards_enroll(
+            passphrase(user, pw.passphrase_file.as_deref(), false)?.as_ref(),
+        ),
     }
 }
 
@@ -2930,36 +2942,35 @@ fn run_recover(
                 .ok_or("no recovery code: give --code-file or run on a terminal")?;
             let code = std::str::from_utf8(code.as_ref()).map_err(|_| "not a recovery code")?;
             let first = !user.device_key().exists();
-            let pass = passphrase(pw.passphrase_file.as_deref(), first)?;
+            let pass = passphrase(user, pw.passphrase_file.as_deref(), first)?;
             client.recover_code(code, pass.as_ref())
         }
-        RecoverAction::Helpdesk { pw } => {
-            client.recover_helpdesk(passphrase(pw.passphrase_file.as_deref(), false)?.as_ref())
-        }
+        RecoverAction::Helpdesk { pw } => client
+            .recover_helpdesk(passphrase(user, pw.passphrase_file.as_deref(), false)?.as_ref()),
         RecoverAction::Deliver {
             deposit,
-            user,
+            user: recipient,
             device,
             request,
             pw,
         } => {
-            let pass = passphrase(pw.passphrase_file.as_deref(), false)?;
+            let pass = passphrase(user, pw.passphrase_file.as_deref(), false)?;
             client.deliver(
                 deposit,
-                (user, device),
+                (recipient, device),
                 Some(pass.as_ref()),
                 request.as_deref(),
             )
         }
         RecoverAction::Fetch { pw } => {
-            client.recover_fetch(passphrase(pw.passphrase_file.as_deref(), false)?.as_ref())
+            client.recover_fetch(passphrase(user, pw.passphrase_file.as_deref(), false)?.as_ref())
         }
         RecoverAction::Finish {
             sealed,
             retire_old,
             pw,
         } => {
-            let pass = passphrase(pw.passphrase_file.as_deref(), false)?;
+            let pass = passphrase(user, pw.passphrase_file.as_deref(), false)?;
             let files = sealed
                 .iter()
                 .map(std::fs::read)
@@ -2993,7 +3004,7 @@ fn run_recover(
             // The passphrase that protects the recovered key here is the
             // device passphrase, as `recover code` asks for.
             let first = !user.device_key().exists();
-            let pass = passphrase(pw.passphrase_file.as_deref(), first)?;
+            let pass = passphrase(user, pw.passphrase_file.as_deref(), first)?;
             client.recover_shards(&words, recovery.as_ref(), pass.as_ref(), device.as_deref())
         }
     }
@@ -3023,11 +3034,11 @@ fn run_seal_device(
                 )?;
                 client.add_passkey_device(seal, pin.as_ref())
             } else if let Some(uri) = pkcs11 {
-                let pin = passphrase(pw.passphrase_file.as_deref(), false)?;
+                let pin = passphrase(user, pw.passphrase_file.as_deref(), false)?;
                 client.add_token_device(seal, module, uri, pin.as_ref())
             } else {
                 let first = !user.device_key().exists() && !user.token_device().exists();
-                let pass = passphrase(pw.passphrase_file.as_deref(), first)?;
+                let pass = passphrase(user, pw.passphrase_file.as_deref(), first)?;
                 client.add_device(seal, pass.as_ref())
             }
         }
@@ -3037,10 +3048,10 @@ fn run_seal_device(
 
 /// `kuipa seal …`: as the user, with their ticket.
 fn run_seal(paths: &Paths, action: &SealCommand) -> Result<Value, Error> {
-    let user = kuipa_tools::seal::UserPaths::from_env()?;
+    let user = &kuipa_tools::seal::UserPaths::from_env(paths)?;
     // The attached security keys, or the playground's software one.
     let authenticator = kuipa_tools::passkey::from_env()?;
-    let client = kuipa_tools::seal::SealClient::new(paths, &user, None)
+    let client = kuipa_tools::seal::SealClient::new(paths, user, None)
         .with_authenticator(authenticator.as_ref());
     match action {
         SealCommand::Create { seal, policy } => client.create(seal, policy.policy()?),
@@ -3048,7 +3059,7 @@ fn run_seal(paths: &Paths, action: &SealCommand) -> Result<Value, Error> {
         SealCommand::Share { seal, who } => client.share(seal, who.sets()),
         SealCommand::Unshare { seal, who } => client.unshare(seal, who.sets()),
         SealCommand::Deposit { action } => run_deposit(&client, action),
-        SealCommand::Device { action } => run_seal_device(&client, &user, action),
+        SealCommand::Device { action } => run_seal_device(&client, user, action),
         SealCommand::File {
             seal,
             file,
@@ -3065,16 +3076,16 @@ fn run_seal(paths: &Paths, action: &SealCommand) -> Result<Value, Error> {
             paths::write_file(Path::new(&out), &sealed, 0o600)?;
             Ok(serde_json::json!({ "seal": seal, "file": file, "sealed": out }))
         }
-        open @ SealCommand::Open { .. } => run_open(client, &user, open),
+        open @ SealCommand::Open { .. } => run_open(client, user, open),
         SealCommand::Reseal {
             seal,
             sealed,
             pw,
             passkey_pin_file,
         } => {
-            let pass = passphrase(pw.passphrase_file.as_deref(), false)?;
+            let pass = passphrase(user, pw.passphrase_file.as_deref(), false)?;
             let needed = client.seal_needs_passkey(seal);
-            let client = with_passkey_pin(client, &user, needed, passkey_pin_file.as_deref())?;
+            let client = with_passkey_pin(client, user, needed, passkey_pin_file.as_deref())?;
             for path in sealed {
                 let again =
                     client.reseal(seal, &kuipa_tools::paths::read(path)?, Some(pass.as_ref()))?;
@@ -3088,9 +3099,9 @@ fn run_seal(paths: &Paths, action: &SealCommand) -> Result<Value, Error> {
             passkey_pin_file,
             offline,
         } => {
-            let pass = passphrase(pw.passphrase_file.as_deref(), false)?;
+            let pass = passphrase(user, pw.passphrase_file.as_deref(), false)?;
             let needed = client.seal_needs_passkey(seal);
-            let client = with_passkey_pin(client, &user, needed, passkey_pin_file.as_deref())?;
+            let client = with_passkey_pin(client, user, needed, passkey_pin_file.as_deref())?;
             client.unlock(
                 seal,
                 pass.as_ref(),
@@ -3115,9 +3126,9 @@ fn run_seal(paths: &Paths, action: &SealCommand) -> Result<Value, Error> {
         } => client.request(seal, &kuipa_tools::paths::read(sealed)?, reason),
         SealCommand::Pending { seal } => client.pending(seal.as_deref()),
         SealCommand::RecoveryCode { pw } => {
-            client.recovery_code(passphrase(pw.passphrase_file.as_deref(), false)?.as_ref())
+            client.recovery_code(passphrase(user, pw.passphrase_file.as_deref(), false)?.as_ref())
         }
-        SealCommand::Recover { action } => run_recover(&client, &user, action),
+        SealCommand::Recover { action } => run_recover(&client, user, action),
         SealCommand::Approve { seal, id } => {
             client.decide(seal, id, kuipa_tools::seal::Decision::Approve)
         }
@@ -3126,7 +3137,7 @@ fn run_seal(paths: &Paths, action: &SealCommand) -> Result<Value, Error> {
         }
         SealCommand::Show { seal } => client.show(seal),
         SealCommand::List => client.list(),
-        SealCommand::RecoveryShards { action } => run_recovery_shards(&client, action),
+        SealCommand::RecoveryShards { action } => run_recovery_shards(&client, user, action),
         SealCommand::Revoke { seal } => client.revoke(seal),
         SealCommand::AdminRevoke { owner, name } => client.admin_revoke(owner, name),
     }
@@ -3408,7 +3419,7 @@ fn advertisement_cache(paths: &Paths) -> Option<std::path::PathBuf> {
         owned
     };
     let host = paths.state().exists().then(|| paths.advertisements());
-    let user = kuipa_tools::seal::UserPaths::from_env()
+    let user = kuipa_tools::seal::UserPaths::from_env(paths)
         .ok()
         .filter(|u| u.device_key().parent().is_some_and(std::path::Path::is_dir))
         .map(|u| u.advertisements());
@@ -3420,8 +3431,16 @@ fn advertisement_cache(paths: &Paths) -> Option<std::path::PathBuf> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let paths = Paths::from_env();
-    krb5_config_fallback(&paths);
+    let paths = match Paths::from_env(cli.client_realm.as_deref()) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("kuipa: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if paths.local_realm().is_none() {
+        krb5_config_fallback(&paths);
+    }
     cli.tracing.init();
     let args = cli.args();
     tracing::debug!("kuipa {}", args.command);
@@ -3431,11 +3450,18 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Seal { action } => run_seal(&paths, action),
         Command::Escrow { action } => run_escrow(&paths, action),
-        Command::Keys { action } => run_keys(&paths, action),
         Command::Tlog { action } => run_tlog(&paths, action),
+        Command::Protect { .. }
+        | Command::Unprotect { .. }
+        | Command::Status
+        | Command::Check { .. } => run(&args, &paths),
+        _ if paths.local_realm().is_some() => {
+            Err(format!("{} is not available in a local client realm", args.command).into())
+        }
+        Command::Keys { action } => run_keys(&paths, action),
         Command::Sign { action } => run_sign(&paths, action),
         Command::Backup { action } => run_backup(&paths, action),
-        _ => run(&args),
+        _ => run(&args, &paths),
     };
     match result {
         Ok(value) => {

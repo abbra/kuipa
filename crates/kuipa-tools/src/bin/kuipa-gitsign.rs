@@ -84,7 +84,7 @@ fn sign(args: &[String]) -> Result<(), Error> {
             &payload()?,
         )?],
     };
-    let host = Paths::from_env();
+    let host = Paths::from_env(None)?;
     let bundles = kuipa_tools::sign::request(&host, None, &asked)?;
     let bundle = bundles.first().ok_or("the server answered no bundle")?;
     std::io::stdout().write_all(armor(&bundle.to_bytes()).as_bytes())?;
@@ -101,7 +101,7 @@ fn verify(args: &[String]) -> Result<bool, Error> {
         .nth(1)
         .ok_or("--verify needs the signature file")?;
     let bundle = Bundle::from_bytes(&dearmor(&std::fs::read_to_string(file)?)?)?;
-    let host = Paths::from_env();
+    let host = Paths::from_env(None)?;
     let (realm, anchors) = kuipa_tools::sign::host_pins(&host)?;
     status(fd, "NEWSIG");
     match bundle.verify(
