@@ -8,10 +8,25 @@ policy_module(kuipad, 0.1.0)
 type kuipad_t;
 type kuipad_exec_t;
 init_daemon_domain(kuipad_t, kuipad_exec_t)
+init_nnp_daemon_domain(kuipad_t)
 
 # kuipad state: /var/lib/ipa/ku (transparency log, peers, signing key)
 type kuipad_var_lib_t;
 files_type(kuipad_var_lib_t)
+
+# Not shared with ipa_helper_t.
+type kuipad_local_var_lib_t;
+files_type(kuipad_local_var_lib_t)
+manage_dirs_pattern(kuipad_t, kuipad_local_var_lib_t, kuipad_local_var_lib_t)
+manage_files_pattern(kuipad_t, kuipad_local_var_lib_t, kuipad_local_var_lib_t)
+
+type kuipad_conf_t;
+files_config_file(kuipad_conf_t)
+allow kuipad_t kuipad_conf_t:file read_file_perms;
+optional_policy(`
+    systemd_userdbd_stream_connect(kuipad_t)
+')
+dev_rw_tpm(kuipad_t)
 
 ########################################
 #
