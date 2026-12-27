@@ -201,6 +201,10 @@ Install this package on IPA servers; ipa-server-install configures it.
 %{_unitdir}/kuipad.socket
 %{_unitdir}/kuipad-keys.service
 %{_unitdir}/kuipad-keys.socket
+%{_unitdir}/kuipad-local.service
+%{_unitdir}/kuipad-local.socket
+%{_unitdir}/kuipa-unseal-local@.service
+%{_sbindir}/kuipa-local-setup
 %{_sysusersdir}/kuipad.conf
 %doc docs/DESIGN.md
 %doc docs/DESIGN-schema.md
@@ -371,6 +375,10 @@ install -Dpm 0644 %{SOURCE8} %{buildroot}%{_sysconfdir}/ipa/kuipad.json.example
 install -Dpm 0644 %{SOURCE11} %{buildroot}%{_unitdir}/kuipad-keys.service
 install -Dpm 0644 %{SOURCE12} %{buildroot}%{_unitdir}/kuipad-keys.socket
 install -Dpm 0644 %{SOURCE13} %{buildroot}%{_sysusersdir}/kuipad.conf
+install -Dpm 0644 contrib/localkdc/kuipad-local.service %{buildroot}%{_unitdir}/kuipad-local.service
+install -Dpm 0644 contrib/localkdc/kuipad-local.socket %{buildroot}%{_unitdir}/kuipad-local.socket
+install -Dpm 0644 contrib/localkdc/kuipa-unseal-local@.service %{buildroot}%{_unitdir}/kuipa-unseal-local@.service
+install -Dpm 0755 contrib/localkdc/kuipa-local-setup %{buildroot}%{_sbindir}/kuipa-local-setup
 install -Dpm 0644 %{SOURCE14} %{buildroot}%{_tmpfilesdir}/kuipa.conf
 
 # SELinux modules: the client side (kuipa) and the server daemon (kuipad).
@@ -442,7 +450,7 @@ fi
 %systemd_post kuipad.socket kuipad.service kuipad-keys.socket kuipad-keys.service
 
 %preun server
-%systemd_preun kuipad.socket kuipad.service kuipad-keys.socket kuipad-keys.service
+%systemd_preun kuipad.socket kuipad.service kuipad-keys.socket kuipad-keys.service kuipad-local.socket kuipad-local.service
 
 %postun server
 %if %{with selinux}
@@ -451,7 +459,7 @@ if [ $1 -eq 0 ]; then
     %selinux_relabel_post -s %{selinuxtype}
 fi
 %endif
-%systemd_postun_with_restart kuipad.service kuipad-keys.service
+%systemd_postun_with_restart kuipad.service kuipad-keys.service kuipad-local.service
 
 # The rotate timer is not restarted on upgrade: it is a monthly calendar timer,
 # and restarting it would reschedule the next run.
