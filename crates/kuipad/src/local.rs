@@ -1,0 +1,786 @@
+//! Single-server directory for a local KDC. The KDC authenticates callers;
+//! local accounts and explicitly listed services determine who is enabled.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use kuipa_enroll::escrow::{BindingHash, Kind, RegisterParams, SealId};
+use kuipa_enroll::join::{
+    ChannelBinding, KERBEROS_BINDING_LEN, KerberosBinding, kerberos_prf_input,
+};
+use kuipa_enroll::keytab::Principal;
+use kuipa_enroll::seal::{
+    Approval, Deposit, DeviceEscrow, EscrowKind, Limits, RecoverySettings, ReleaseRequest, Seal,
+    State,
+};
+use kuipa_enroll::server::{Accepted, Directory, Mark, Use};
+use kuipa_gssapi::GssServerCred;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tang_pqc::ExchangeKey;
+
+use crate::config::{Config, LocalConfig};
+use crate::keystore::write_private;
+use crate::{Error, lock, userdb};
+
+/// The local directory and the acceptor for its one server.
+pub struct LocalDirectory {
+    cred: GssServerCred,
+    config: LocalConfig,
+    server: String,
+    store: Store,
+    escrow_key: Mutex<Option<ExchangeKey>>,
+}
+
+/// Seal changes and their counters commit together. There are no replicas,
+/// so the totals are the authoritative counters.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    seal: Seal,
+    requests: Vec<ReleaseRequest>,
+    deposits: Vec<Deposit>,
+}
+
+impl Record {
+    fn request(&mut self, id: &str) -> Result<&mut ReleaseRequest, Error> {
+        let r = self
+            .requests
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or("no such release request")?;
+        if r.denied.is_some() {
+            return Err("release request already denied".into());
+        }
+        Ok(r)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    principal: String,
+    /// A user name may never silently pass its seals to a different UID.
+    /// Services have no local UID.
+    uid: Option<u32>,
+    keytab: BTreeSet<BindingHash>,
+    files: BTreeSet<BindingHash>,
+    devices: Vec<DeviceEscrow>,
+}
+
+impl Account {
+    fn register(&mut self, kind: Kind, bindings: &[BindingHash], retire: &[BindingHash]) {
+        match kind {
+            Kind::Keytab => {
+                self.keytab.clear();
+                self.keytab.extend(bindings);
+            }
+            Kind::File => {
+                for old in retire {
+                    self.files.remove(old);
+                }
+                self.files.extend(bindings);
+            }
+        }
+    }
+}
+
+struct Store {
+    dir: PathBuf,
+    realm: String,
+    // Keep a second daemon out, including while a file is being replaced.
+    _exclusive: File,
+    writes: Mutex<()>,
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Store {
+    fn open(key_dir: &Path, realm: &str) -> Result<Self, Error> {
+        let dir = key_dir.join("local");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)?;
+        let exclusive = File::open(&dir)?;
+        exclusive.try_lock()?;
+        let marker = dir.join("realm");
+        match fs::read_to_string(&marker) {
+            Ok(name) if name != realm => {
+                return Err("local directory belongs to another realm".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if fs::read_dir(&dir)?.next().is_some() {
+                    return Err("missing realm in nonempty local directory".into());
+                }
+                write_private(&marker, realm.as_bytes())?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Self {
+            dir,
+            realm: realm.to_owned(),
+            _exclusive: exclusive,
+            writes: Mutex::new(()),
+        })
+    }
+
+    fn seal_path(&self, id: &SealId) -> PathBuf {
+        self.dir.join(format!("seal-{id}.json"))
+    }
+
+    fn record(&self, id: &SealId) -> Result<Option<Record>, Error> {
+        let record: Option<Record> = read(&self.seal_path(id))?;
+        if record.as_ref().is_some_and(|r| r.seal.id != *id) {
+            return Err("wrong seal in local directory".into());
+        }
+        Ok(record)
+    }
+
+    fn check_seal(&self, seal: &Seal) -> Result<(), Error> {
+        if seal.owner.parse::<Principal>()?.realm() != self.realm {
+            return Err("seal owner is not local".into());
+        }
+        if seal.policy.factors.passkey {
+            return Err("the local directory does not support passkeys".into());
+        }
+        let approvers = seal.policy.approvals.as_ref().map(|a| &a.from);
+        for members in [&seal.managers, &seal.members, &seal.depositors]
+            .into_iter()
+            .chain(approvers)
+        {
+            // The server normalizes user and service names to full
+            // principals, but permits trusted users in the IPA backend.
+            for name in members.users.iter().chain(&members.services) {
+                if name.parse::<Principal>()?.realm() != self.realm {
+                    return Err("seal member or approver is not local".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn matching(&self, matches: impl Fn(&Seal) -> bool) -> Result<Vec<Seal>, Error> {
+        let mut seals = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("seal-"))
+                .and_then(|n| n.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let record = self.record(&id.parse()?)?.ok_or("missing seal record")?;
+            if matches(&record.seal) {
+                seals.push(record.seal);
+            }
+        }
+        Ok(seals)
+    }
+
+    fn save(&self, record: &Record) -> Result<(), Error> {
+        write_private(
+            &self.seal_path(&record.seal.id),
+            &serde_json::to_vec(record)?,
+        )
+    }
+
+    fn add(&self, seal: &Seal) -> Result<(), Error> {
+        self.check_seal(seal)?;
+        let _guard = lock(&self.writes);
+        if !self
+            .matching(|s| s.id == seal.id || (s.owner == seal.owner && s.name == seal.name))?
+            .is_empty()
+        {
+            return Err("seal id or name already in use".into());
+        }
+        let mut seal = seal.clone();
+        seal.unlocks = 0;
+        self.save(&Record {
+            seal,
+            requests: Vec::new(),
+            deposits: Vec::new(),
+        })
+    }
+
+    fn change(
+        &self,
+        id: &SealId,
+        edit: impl FnOnce(&mut Record) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let _guard = lock(&self.writes);
+        let mut record = self.record(id)?.ok_or("no such seal")?;
+        edit(&mut record)?;
+        self.save(&record)
+    }
+
+    fn replace(&self, seal: &Seal) -> Result<(), Error> {
+        self.check_seal(seal)?;
+        self.change(&seal.id, |record| {
+            let old = &mut record.seal;
+            if old.owner != seal.owner || old.name != seal.name {
+                return Err("seal owner and name cannot change".into());
+            }
+            if old.state == State::Revoked && seal.state != State::Revoked {
+                return Err("cannot re-enable a revoked seal".into());
+            }
+            // A release may have committed since the server read this seal.
+            let unlocks = old.unlocks;
+            old.clone_from(seal);
+            old.unlocks = unlocks;
+            Ok(())
+        })
+    }
+
+    fn count(&self, id: &SealId, request: Option<&str>, limit: Option<u64>) -> Result<Use, Error> {
+        let _guard = lock(&self.writes);
+        let mut record = self.record(id)?.ok_or("no such seal")?;
+        if record.seal.state == State::Revoked {
+            return Err("seal revoked".into());
+        }
+        let count = match request {
+            Some(r) => &mut record.request(r)?.uses,
+            None => &mut record.seal.unlocks,
+        };
+        if *count >= limit.unwrap_or(u64::MAX) {
+            return Ok(Use::LimitReached);
+        }
+        *count += 1;
+        self.save(&record)?;
+        Ok(Use::Counted)
+    }
+
+    // A Kerberos name can contain slashes and can exceed NAME_MAX.
+    fn account_path(&self, name: &str) -> Result<PathBuf, Error> {
+        let hash = tang_pqc::primitives::sha256(&[name.as_bytes()])?;
+        let id = native_ossl::util::hex_encode(hash);
+        Ok(self.dir.join(format!("principal-{id}.json")))
+    }
+
+    fn account(&self, name: &str) -> Result<Option<Account>, Error> {
+        let account: Option<Account> = read(&self.account_path(name)?)?;
+        if account.as_ref().is_some_and(|a| a.principal != name) {
+            return Err("wrong principal in local directory".into());
+        }
+        Ok(account)
+    }
+
+    fn pin(&self, name: &str, uid: Option<u32>) -> Result<bool, Error> {
+        let _guard = lock(&self.writes);
+        if let Some(account) = self.account(name)? {
+            return Ok(account.uid == uid);
+        }
+        let account = Account {
+            principal: name.to_owned(),
+            uid,
+            keytab: BTreeSet::new(),
+            files: BTreeSet::new(),
+            devices: Vec::new(),
+        };
+        write_private(&self.account_path(name)?, &serde_json::to_vec(&account)?)?;
+        Ok(true)
+    }
+
+    fn change_account(&self, name: &str, edit: impl FnOnce(&mut Account)) -> Result<(), Error> {
+        let _guard = lock(&self.writes);
+        let mut account = self.account(name)?.ok_or("no such local account")?;
+        edit(&mut account);
+        write_private(&self.account_path(name)?, &serde_json::to_vec(&account)?)
+    }
+}
+
+/// A UID-bound local account or an explicitly admitted service.
+enum Identity {
+    User(userdb::User),
+    Service,
+}
+
+impl Identity {
+    fn enabled(&self) -> bool {
+        !matches!(self, Self::User(user) if user.locked)
+    }
+}
+
+impl LocalDirectory {
+    /// Open the local state and acquire credentials for the configured principal.
+    ///
+    /// # Errors
+    ///
+    /// The keytab cannot be used or the state is busy, inaccessible or for another realm.
+    pub fn open(cfg: &Config, local: &LocalConfig) -> Result<Self, Error> {
+        Ok(Self {
+            cred: GssServerCred::acquire_principal(&cfg.principal, &cfg.keytab)?,
+            config: local.clone(),
+            server: cfg.server.clone(),
+            store: Store::open(&cfg.key_dir, &cfg.realm)?,
+            escrow_key: Mutex::new(None),
+        })
+    }
+
+    fn identity(&self, principal: &Principal) -> Result<Option<Identity>, Error> {
+        if principal.realm() != self.store.realm {
+            return Ok(None);
+        }
+        let full = principal.to_string();
+        let identity = match principal.components() {
+            [name] if !name.contains('@') => {
+                let Some(user) = userdb::lookup(name)? else {
+                    return Ok(None);
+                };
+                // A temporary lock must not look like leaving a group: the
+                // server prunes departed members' registered devices.
+                let bound = if user.locked {
+                    self.store
+                        .account(&full)?
+                        .is_some_and(|a| a.uid == Some(user.uid))
+                } else {
+                    self.store.pin(&full, Some(user.uid))?
+                };
+                if !bound {
+                    return Ok(None);
+                }
+                Identity::User(user)
+            }
+            [_, _] if self.config.services.contains(&full) && self.store.pin(&full, None)? => {
+                Identity::Service
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(identity))
+    }
+
+    fn require_active(&self, principal: &Principal) -> Result<(), Error> {
+        if self.principal_locked(principal)? {
+            return Err(format!("{principal} is not an enabled local principal").into());
+        }
+        Ok(())
+    }
+}
+
+impl Directory for LocalDirectory {
+    fn servers(&self) -> Result<Vec<String>, Error> {
+        Ok(vec![self.server.clone()])
+    }
+
+    fn accept_user(&self, token: &[u8], cb: &ChannelBinding) -> Result<Accepted, Error> {
+        let (principal, derived) = kuipa_gssapi::accept_bound(
+            &self.cred,
+            token,
+            cb,
+            &kerberos_prf_input(cb),
+            KERBEROS_BINDING_LEN,
+        )?;
+        self.require_active(&principal.parse()?)?;
+        Ok(Accepted {
+            principal,
+            binding: KerberosBinding::new(&derived)?,
+            transited: None,
+        })
+    }
+
+    fn principal_locked(&self, principal: &Principal) -> Result<bool, Error> {
+        Ok(!self
+            .identity(principal)?
+            .as_ref()
+            .is_some_and(Identity::enabled))
+    }
+
+    fn principal_groups(&self, principal: &Principal) -> Result<Vec<String>, Error> {
+        match self.identity(principal)? {
+            Some(Identity::User(user)) => user.groups(),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn seal_admin(&self, principal: &Principal) -> Result<bool, Error> {
+        let Some(group) = &self.config.admin_group else {
+            return Ok(false);
+        };
+        match self.identity(principal)? {
+            Some(Identity::User(user)) if !user.locked => Ok(user.groups()?.contains(group)),
+            _ => Ok(false),
+        }
+    }
+
+    fn seal_limits(&self) -> Result<Limits, Error> {
+        Ok(self.config.limits.clone())
+    }
+
+    fn seal_add(&self, seal: &Seal) -> Result<(), Error> {
+        self.store.add(seal)
+    }
+
+    fn seal_get(&self, id: &SealId) -> Result<Option<Seal>, Error> {
+        Ok(self.store.record(id)?.map(|r| r.seal))
+    }
+
+    fn seal_update(&self, seal: &Seal) -> Result<(), Error> {
+        self.store.replace(seal)
+    }
+
+    fn seal_unlock(&self, id: &SealId, _: &str, limit: Option<u64>) -> Result<Use, Error> {
+        self.store.count(id, None, limit)
+    }
+
+    fn seals_of(&self, owner: &Principal) -> Result<Vec<Seal>, Error> {
+        let owner = owner.to_string();
+        self.store.matching(|s| s.owner == owner)
+    }
+
+    fn seals_shared_with(
+        &self,
+        principal: &Principal,
+        groups: &[String],
+    ) -> Result<Vec<Seal>, Error> {
+        self.store.matching(|s| {
+            s.managers.admits(principal, groups)
+                || s.members.admits(principal, groups)
+                || s.depositors.admits(principal, groups)
+        })
+    }
+
+    fn seals_approved_by(
+        &self,
+        principal: &Principal,
+        groups: &[String],
+    ) -> Result<Vec<Seal>, Error> {
+        self.store.matching(|s| {
+            s.policy
+                .approvals
+                .as_ref()
+                .is_some_and(|a| a.from.admits(principal, groups))
+        })
+    }
+
+    fn release_add(&self, request: &ReleaseRequest) -> Result<(), Error> {
+        self.store.change(&request.seal, |r| {
+            if r.requests.iter().any(|q| q.id == request.id) {
+                return Err("release request already exists".into());
+            }
+            r.requests.push(request.core());
+            Ok(())
+        })
+    }
+
+    fn releases(&self, id: &SealId) -> Result<Vec<ReleaseRequest>, Error> {
+        Ok(self.store.record(id)?.ok_or("no such seal")?.requests)
+    }
+
+    fn release_mark(
+        &self,
+        id: &SealId,
+        request: &str,
+        approval: &Approval,
+        mark: Mark,
+    ) -> Result<(), Error> {
+        self.store.change(id, |r| {
+            let request = r.request(request)?;
+            match mark {
+                Mark::Deny => request.denied = Some(approval.clone()),
+                Mark::Approve => {
+                    if request
+                        .approvals
+                        .iter()
+                        .any(|a| a.approver == approval.approver)
+                    {
+                        return Err("already approved".into());
+                    }
+                    request.approvals.push(approval.clone());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn release_use(&self, id: &SealId, request: &str, _: &str, limit: u64) -> Result<Use, Error> {
+        self.store.count(id, Some(request), Some(limit))
+    }
+
+    fn recovery_settings(&self) -> Result<Option<RecoverySettings>, Error> {
+        Ok(self.config.recovery.clone())
+    }
+
+    fn deposit_add(&self, deposit: &Deposit) -> Result<(), Error> {
+        self.store.change(&deposit.seal, |r| {
+            if r.deposits.iter().any(|d| d.id == deposit.id) {
+                return Err("deposit already exists".into());
+            }
+            r.deposits.push(deposit.clone());
+            Ok(())
+        })
+    }
+
+    fn deposits(&self, id: &SealId) -> Result<Vec<Deposit>, Error> {
+        Ok(self.store.record(id)?.ok_or("no such seal")?.deposits)
+    }
+
+    fn deposit_remove(&self, id: &SealId, deposit: &str) -> Result<(), Error> {
+        self.store.change(id, |r| {
+            let index = r
+                .deposits
+                .iter()
+                .position(|d| d.id == deposit)
+                .ok_or("no such deposit")?;
+            r.deposits.swap_remove(index);
+            Ok(())
+        })
+    }
+
+    fn device_escrow_set(&self, principal: &Principal, escrow: &DeviceEscrow) -> Result<(), Error> {
+        self.require_active(principal)?;
+        self.store.change_account(&principal.to_string(), |a| {
+            a.devices
+                .retain(|d| d.kind != escrow.kind || d.device != escrow.device);
+            a.devices.push(escrow.clone());
+        })
+    }
+
+    fn device_escrows(&self, principal: &Principal) -> Result<Vec<DeviceEscrow>, Error> {
+        self.require_active(principal)?;
+        Ok(self
+            .store
+            .account(&principal.to_string())?
+            .ok_or("no such local account")?
+            .devices)
+    }
+
+    fn shards_replace(&self, principal: &Principal, rows: &[DeviceEscrow]) -> Result<(), Error> {
+        self.require_active(principal)?;
+        self.store.change_account(&principal.to_string(), |a| {
+            a.devices
+                .retain(|d| !matches!(d.kind, EscrowKind::Shards | EscrowKind::ShardsKey));
+            a.devices.extend_from_slice(rows);
+        })
+    }
+
+    fn register_escrow(
+        &self,
+        principal: &Principal,
+        bindings: &[BindingHash],
+    ) -> Result<(), Error> {
+        self.require_active(principal)?;
+        self.store.change_account(&principal.to_string(), |a| {
+            a.register(Kind::Keytab, bindings, &[]);
+        })
+    }
+
+    fn register_with_gss(
+        &self,
+        params: &RegisterParams,
+        bindings: &[BindingHash],
+        token: &[u8],
+        cb: &ChannelBinding,
+    ) -> Result<KerberosBinding, Error> {
+        let caller = self.accept_user(token, cb)?;
+        if caller.principal != params.principal.to_string() {
+            return Err("cannot register bindings for another principal".into());
+        }
+        self.store.change_account(&caller.principal, |a| {
+            a.register(params.kind, bindings, &params.retire);
+        })?;
+        Ok(caller.binding)
+    }
+
+    fn escrow_allowed(
+        &self,
+        principal: &Principal,
+        kind: Kind,
+        binding: &BindingHash,
+    ) -> Result<bool, Error> {
+        let Some(account) = self.store.account(&principal.to_string())? else {
+            return Ok(false);
+        };
+        let registered = match kind {
+            Kind::Keytab => account.keytab.contains(binding),
+            Kind::File => account.files.contains(binding),
+        };
+        Ok(registered && !self.principal_locked(principal)?)
+    }
+
+    fn escrow_servers(&self) -> Result<Vec<(String, ExchangeKey)>, Error> {
+        Ok(lock(&self.escrow_key)
+            .iter()
+            .map(|k| (self.server.clone(), k.clone()))
+            .collect())
+    }
+
+    fn publish_escrow_key(&self, server: &str, key: &ExchangeKey) -> Result<(), Error> {
+        if server != self.server {
+            return Err("cannot publish another server's escrow key".into());
+        }
+        *lock(&self.escrow_key) = Some(key.clone());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const REALM: &str = "LOCAL.TEST";
+
+    fn temp(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("kuipad-local-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    fn seal() -> Seal {
+        serde_json::from_value(serde_json::json!({
+            "id": "000102030405060708090a0b0c0d0e0f",
+            "owner": "alice@LOCAL.TEST",
+            "name": "backup",
+            "policy": {"factors": {"ticket": true}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn updates_preserve_release_and_unlock_counts_across_restarts() {
+        let dir = temp("counts");
+        let store = Store::open(&dir, REALM).unwrap();
+        assert!(Store::open(&dir, REALM).is_err());
+        let mut seal = seal();
+        let id = seal.id;
+        store.add(&seal).unwrap();
+        let mut duplicate = seal.clone();
+        duplicate.id = SealId::from_bytes([1; 16]);
+        assert!(store.add(&duplicate).is_err());
+        store
+            .change(&id, |r| {
+                r.requests.push(ReleaseRequest {
+                    id: "request".into(),
+                    seal: id,
+                    requester: seal.owner.clone(),
+                    bindings: vec![],
+                    reason: "restore".into(),
+                    created: 1,
+                    not_after: 30,
+                    approvals: vec![Approval {
+                        approver: "bob@LOCAL.TEST".into(),
+                        at: 2,
+                    }],
+                    denied: None,
+                    uses: 0,
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.count(&id, Some("request"), Some(1)).unwrap(),
+            Use::Counted
+        );
+        assert_eq!(store.count(&id, None, Some(1)).unwrap(), Use::Counted);
+        seal.members.groups.push("operators".into());
+        store.replace(&seal).unwrap();
+        drop(store);
+
+        assert!(Store::open(&dir, "OTHER.TEST").is_err());
+        let store = Store::open(&dir, REALM).unwrap();
+        let record = store.record(&id).unwrap().unwrap();
+        assert_eq!(record.seal.members, seal.members);
+        assert_eq!(record.seal.unlocks, 1);
+        assert_eq!(record.requests[0].approvals[0].approver, "bob@LOCAL.TEST");
+        assert_eq!(
+            store.count(&id, Some("request"), Some(1)).unwrap(),
+            Use::LimitReached
+        );
+        assert_eq!(store.count(&id, None, Some(1)).unwrap(), Use::LimitReached);
+        let mode = fs::metadata(store.seal_path(&id))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn uid_and_binding_sets_survive_reopen() {
+        let dir = temp("account");
+        let store = Store::open(&dir, REALM).unwrap();
+        let name = "alice@LOCAL.TEST";
+        let old = BindingHash::Sha256([1; 32]);
+        let current = BindingHash::Sha384([2; 48]);
+        assert!(store.pin(name, Some(1001)).unwrap());
+        store
+            .change_account(name, |a| {
+                a.register(Kind::Keytab, &[old], &[]);
+                a.register(Kind::File, &[old, current], &[]);
+                a.register(Kind::Keytab, &[current], &[]);
+                a.register(Kind::File, &[], &[current]);
+            })
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&dir, REALM).unwrap();
+        assert!(!store.pin(name, Some(1002)).unwrap());
+        assert!(store.pin(name, Some(1001)).unwrap());
+        let account = store.account(name).unwrap().unwrap();
+        assert_eq!(account.keytab, BTreeSet::from([current]));
+        assert_eq!(account.files, BTreeSet::from([old]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unsupported_policies_and_stale_updates_do_not_change_a_seal() {
+        let dir = temp("policy");
+        let store = Store::open(&dir, REALM).unwrap();
+        let mut seal = seal();
+        seal.members.users.push("bob@OTHER.TEST".into());
+        assert!(store.add(&seal).is_err());
+        seal.members.users.clear();
+        seal.policy.factors.passkey = true;
+        assert!(store.add(&seal).is_err());
+        seal.policy.factors.passkey = false;
+        store.add(&seal).unwrap();
+        seal.policy.factors.passkey = true;
+        assert!(store.replace(&seal).is_err());
+        seal.policy.factors.passkey = false;
+        seal.policy.approvals = Some(kuipa_enroll::seal::Approvals {
+            m: 1,
+            from: kuipa_enroll::seal::Members {
+                users: vec!["bob@OTHER.TEST".into()],
+                ..Default::default()
+            },
+            window: None,
+            uses: None,
+        });
+        assert!(store.replace(&seal).is_err());
+        seal.policy.approvals = None;
+        let mut revoked = seal.clone();
+        revoked.state = State::Revoked;
+        store.replace(&revoked).unwrap();
+        assert!(store.replace(&seal).is_err());
+        assert_eq!(store.record(&seal.id).unwrap().unwrap().seal, revoked);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_unlocks_cannot_spend_the_same_use() {
+        let dir = temp("race");
+        let store = Store::open(&dir, REALM).unwrap();
+        let seal = seal();
+        store.add(&seal).unwrap();
+        std::thread::scope(|scope| {
+            let unlock = || store.count(&seal.id, None, Some(1)).unwrap();
+            let first = scope.spawn(unlock);
+            let second = unlock();
+            assert_ne!(first.join().unwrap(), second);
+        });
+        assert_eq!(store.record(&seal.id).unwrap().unwrap().seal.unlocks, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

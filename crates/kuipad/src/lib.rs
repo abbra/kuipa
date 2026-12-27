@@ -9,6 +9,7 @@ pub mod keys;
 pub mod keystore;
 pub mod ledger;
 pub mod limit;
+pub mod local;
 pub mod peers;
 pub mod tang;
 pub mod trust;
