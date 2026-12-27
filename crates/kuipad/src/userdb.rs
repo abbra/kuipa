@@ -1,0 +1,241 @@
+//! Direct Varlink: the `incomplete` flag lives outside the user record.
+//! Losing it could let a device-only release bypass shadow account expiry.
+
+use std::time::Duration;
+
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use crate::Error;
+
+const SOCKET: &str = "/run/systemd/userdb/io.systemd.Multiplexer";
+const SERVICE: &str = "io.systemd.Multiplexer";
+const MAX_REPLY: u64 = 4 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Reply<'a> {
+    #[serde(borrow)]
+    parameters: Option<&'a serde_json::value::RawValue>,
+    error: Option<String>,
+    #[serde(default)]
+    continues: bool,
+}
+
+async fn replies<T: DeserializeOwned>(
+    input: impl AsyncRead + Unpin,
+    more: bool,
+) -> Result<Vec<T>, Error> {
+    let mut reader = BufReader::new(input.take(MAX_REPLY));
+    let mut buf = Vec::new();
+    let mut records = Vec::new();
+    loop {
+        buf.clear();
+        reader.read_until(0, &mut buf).await?;
+        if buf.pop() != Some(0) {
+            return Err("truncated or oversized userdb reply".into());
+        }
+        // Error replies may carry an empty parameters object.
+        let envelope: Reply<'_> = serde_json::from_slice(&buf)?;
+        if let Some(error) = envelope.error {
+            if error == "io.systemd.UserDatabase.NoRecordFound" && !envelope.continues {
+                return Ok(records);
+            }
+            return Err(format!("userdb: {error}").into());
+        }
+        records.push(serde_json::from_str(
+            envelope
+                .parameters
+                .ok_or("missing userdb parameters")?
+                .get(),
+        )?);
+        if !envelope.continues {
+            return Ok(records);
+        }
+        if !more {
+            return Err("ambiguous userdb identity".into());
+        }
+    }
+}
+
+// Directory operations run on the daemon's blocking pool. Bound the whole
+// stream, not just individual reads: partial membership must never be used.
+fn query<T: DeserializeOwned>(
+    method: &str,
+    mut parameters: serde_json::Value,
+    more: bool,
+) -> Result<Vec<T>, Error> {
+    parameters["service"] = json!(SERVICE);
+    let mut request = serde_json::to_vec(&json!({
+        "method":format!("io.systemd.UserDatabase.{method}"), "parameters":parameters, "more":more
+    }))?;
+    request.push(0);
+    tokio::runtime::Handle::try_current()?.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut socket = UnixStream::connect(SOCKET).await?;
+            socket.write_all(&request).await?;
+            replies(socket, more).await
+        })
+        .await?
+    })
+}
+
+#[derive(Deserialize)]
+struct Record<T> {
+    record: T,
+    incomplete: bool,
+}
+
+#[derive(Deserialize)]
+struct Account {
+    #[serde(rename = "userName")]
+    name: String,
+    uid: u32,
+    gid: u32,
+    disposition: Option<String>,
+    #[serde(default)]
+    locked: bool,
+    #[serde(rename = "notBeforeUSec")]
+    start: Option<u64>,
+    #[serde(rename = "notAfterUSec")]
+    end: Option<u64>,
+}
+
+pub(crate) struct User {
+    name: String,
+    pub uid: u32,
+    gid: u32,
+    pub locked: bool,
+}
+
+impl Record<Account> {
+    fn admit(self, name: &str, now: u64) -> Result<Option<User>, Error> {
+        let a = self.record;
+        if self.incomplete || a.name != name {
+            return Err("incomplete or aliased userdb account".into());
+        }
+        if a.uid < 1000
+            || a.uid == 65534
+            || a.uid == u32::MAX
+            || matches!(name, "root" | "nobody")
+            || a.disposition.as_deref().is_some_and(|d| d != "regular")
+        {
+            return Ok(None);
+        }
+        Ok(Some(User {
+            name: a.name,
+            uid: a.uid,
+            gid: a.gid,
+            locked: a.locked || a.start.is_some_and(|t| now < t) || a.end.is_some_and(|t| now >= t),
+        }))
+    }
+}
+
+pub(crate) fn lookup(name: &str) -> Result<Option<User>, Error> {
+    let Some(record) =
+        query::<Record<Account>>("GetUserRecord", json!({"userName":name}), false)?.pop()
+    else {
+        return Ok(None);
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    record.admit(name, now.as_micros().try_into()?)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Group {
+    group_name: String,
+    gid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Membership {
+    user_name: String,
+    group_name: String,
+}
+
+impl User {
+    pub fn groups(&self) -> Result<Vec<String>, Error> {
+        let primary = query::<Record<Group>>("GetGroupRecord", json!({"gid":self.gid}), false)?
+            .pop()
+            .ok_or("missing primary group")?
+            .record;
+        if primary.gid != self.gid {
+            return Err("wrong primary group".into());
+        }
+        let mut names = vec![primary.group_name];
+        for membership in
+            query::<Membership>("GetMemberships", json!({"userName":self.name}), true)?
+        {
+            if membership.user_name != self.name {
+                return Err("mismatched userdb membership".into());
+            }
+            names.push(membership.group_name);
+        }
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_boundaries() {
+        let record = |uid, incomplete, locked| {
+            serde_json::from_value::<Record<Account>>(json!({
+            "incomplete":incomplete, "record":{"userName":"alice","uid":uid,"gid":1000,"locked":locked,
+            "notBeforeUSec":10,"notAfterUSec":20}
+        })).unwrap()
+        };
+        for uid in [0, 999, 65534] {
+            assert!(
+                record(uid, false, false)
+                    .admit("alice", 10)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(record(1000, true, false).admit("alice", 10).is_err());
+        assert!(record(1000, false, false).admit("alias", 10).is_err());
+        for (now, lock, denied) in [
+            (9, false, true),
+            (10, false, false),
+            (19, true, true),
+            (20, false, true),
+        ] {
+            assert_eq!(
+                record(1000, false, lock)
+                    .admit("alice", now)
+                    .unwrap()
+                    .unwrap()
+                    .locked,
+                denied
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn membership_failure_is_not_departure() {
+        let partial =
+            b"{\"parameters\":{\"userName\":\"a\",\"groupName\":\"g\"},\"continues\":true}\0";
+        let failed = b"{\"error\":\"io.systemd.UserDatabase.ServiceNotAvailable\"}\0";
+        let absent = b"{\"error\":\"io.systemd.UserDatabase.NoRecordFound\",\"parameters\":{}}\0";
+        assert!(
+            replies::<Membership>(&absent[..], true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(replies::<Membership>(&partial[..], true).await.is_err());
+        assert!(
+            replies::<Membership>(&[&partial[..], failed].concat()[..], true)
+                .await
+                .is_err()
+        );
+    }
+}

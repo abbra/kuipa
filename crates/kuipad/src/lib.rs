@@ -12,6 +12,7 @@ pub mod limit;
 pub mod peers;
 pub mod tang;
 pub mod trust;
+mod userdb;
 
 /// The error every fallible operation here boxes.
 pub(crate) type Error = Box<dyn std::error::Error + Send + Sync>;
