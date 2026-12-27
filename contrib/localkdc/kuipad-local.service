@@ -1,0 +1,32 @@
+[Unit]
+Description=kuipa seals, escrow and Tang for the local Kerberos realm
+Requires=kuipad-local.socket systemd-userdbd.socket
+After=kuipad-local.socket systemd-userdbd.socket
+
+[Service]
+ExecStart=/usr/libexec/kuipad serve --config /etc/kuipa/kuipad-local.json
+# userdb only sends complete account records to UID 0 or the account itself.
+User=root
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/kuipad-local
+# SELinux denies init_t mounton shadow_t. The capability-free daemon
+# cannot read mode-000 shadow files; kuipad_t has no shadow access.
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+DeviceAllow=/dev/tpm0 rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+Restart=on-failure
+RestartSec=5s

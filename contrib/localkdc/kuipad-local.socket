@@ -1,0 +1,10 @@
+[Unit]
+Description=Local kuipa client socket
+
+[Socket]
+ListenStream=/run/kuipad-local.sock
+SocketMode=0666
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
