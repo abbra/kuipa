@@ -57,6 +57,9 @@ pub struct App {
     pub keys: Option<Arc<crate::keys::KeysBackend>>,
     /// This server's transparency log, if it keeps one (`DESIGN-tlog.md`).
     pub ledger: Option<Arc<crate::ledger::FileLedger>>,
+    // A standalone operation may read, authorize, then replace a complete
+    // seal. Keep that sequence together, even if the HTTP caller disconnects.
+    local_transaction: Option<std::sync::Mutex<()>>,
 }
 
 impl App {
@@ -72,6 +75,7 @@ impl App {
             tang: None,
             keys: None,
             ledger: None,
+            local_transaction: None,
         }
     }
 
@@ -155,11 +159,43 @@ fn admit_for(
 
 /// The router.
 pub fn router(app: Arc<App>) -> Router {
+    routes(app, false)
+}
+
+/// Kernel credentials of a directly connected UNIX client.
+#[derive(Clone, Copy)]
+pub struct PeerUid(Option<u32>);
+
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, tokio::net::UnixListener>,
+    > for PeerUid
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
+    }
+}
+
+/// Direct clients cannot assert their source via proxy headers.
+pub fn local_router(mut app: App) -> Router {
+    app.local_transaction = Some(std::sync::Mutex::new(()));
+    routes(Arc::new(app), true).layer(axum::middleware::from_fn(
+        |axum::extract::ConnectInfo(PeerUid(uid)): axum::extract::ConnectInfo<PeerUid>,
+         mut req: axum::extract::Request,
+         next: axum::middleware::Next| async move {
+            let Some(uid) = uid else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            req.headers_mut().insert("x-forwarded-for", uid.into());
+            next.run(req).await
+        },
+    ))
+}
+
+fn routes(app: Arc<App>, local: bool) -> Router {
     let mut router = Router::new()
         .route("/ipa/ku/adv", get(advertisement))
         .route("/ipa/ku/rec/{kid}", post(recover))
-        .route("/ipa/ku/peer/sync", post(peer_sync))
-        .route("/ipa/ku/peer/spend", post(peer_spend))
         .route("/ipa/ku/anchor-log", get(anchor_log))
         .route("/ipa/ku/claim-log/{anchor}", get(claim_log))
         .route("/ipa/ku/tlog/{id}/head", get(log_head))
@@ -167,14 +203,22 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/ipa/ku/tlog/{id}/leaves", get(log_leaves))
         .route("/ipa/ku/tlog/{id}/proof", get(log_proof))
         .route("/ipa/ku/tlog/{id}/consistency", get(log_consistency))
-        .route("/ipa/ku/trust/{kid}", post(establish_trust))
         .route("/ipa/ku/tang/adv", get(tang_advertisement))
         .route("/ipa/ku/tang/adv/{thp}", get(tang_advertisement_for))
         .route("/ipa/ku/tang/key/{kid}", get(tang_exchange_key))
         .route("/ipa/ku/tang/rec/{kid}", post(tang_recover));
+    if !local {
+        router = router
+            .route("/ipa/ku/peer/sync", post(peer_sync))
+            .route("/ipa/ku/peer/spend", post(peer_spend))
+            .route("/ipa/ku/trust/{kid}", post(establish_trust));
+    }
     // Only a host-keyed OTP is limited per host (inside `exchange`);
     // Kerberos-only operations use the source's bucket alone.
     for op in Operation::ALL {
+        if local && !matches!(op, Operation::Register | Operation::Seal | Operation::Tlog) {
+            continue;
+        }
         router = router.route(
             &format!("/ipa/ku/{}/{{id}}", op.path()),
             post(
@@ -591,6 +635,7 @@ async fn exchange(
     let result = tokio::task::spawn_blocking({
         let app = app.clone();
         move || {
+            let _guard = app.local_transaction.as_ref().map(crate::lock);
             app.server
                 .handle(&request, &*app.directory)
                 .map(|r| r.to_bytes())
@@ -642,6 +687,7 @@ async fn recover(
         return status.into_response();
     }
     let result = tokio::task::spawn_blocking(move || {
+        let _guard = app.local_transaction.as_ref().map(crate::lock);
         let limited = std::cell::Cell::new(false);
         let admit = |opener: &kuipa_enroll::keytab::Principal| {
             let ok = app.limiter.check(&opener.to_string(), None).is_ok();
