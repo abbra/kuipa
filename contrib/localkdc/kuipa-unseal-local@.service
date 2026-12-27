@@ -1,0 +1,13 @@
+[Unit]
+Description=Unseal kuipa files and keytabs for %i
+Requires=kuipad-local.socket
+After=kuipad-local.socket tpm2.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/kuipa-unseal --client-realm %i --all
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
