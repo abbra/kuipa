@@ -22,14 +22,43 @@ use kuipa_enroll::delegation::MAX_WANTED;
 use reqwest::StatusCode;
 use tang_pqc::b64;
 
-/// How to authenticate the server's TLS certificate.
+/// How to reach and authenticate a deployment.
 #[derive(Clone, Debug)]
-pub enum Trust {
+pub enum Trust<'a> {
     /// First contact: any certificate (the protocol authenticates the
     /// server through the realm anchor instead).
     FirstContact,
     /// The IPA CA chain (DER), Merkle Tree CAs included.
     Ca(Vec<Vec<u8>>),
+    /// A provisioned server name and socket, never a network endpoint.
+    Local(&'a crate::paths::LocalServer),
+}
+
+impl<'a> Trust<'a> {
+    /// Public readers use the selected socket or verify the advertisement
+    /// itself on first contact, without relying on a host CA.
+    pub(crate) fn public(paths: &'a crate::paths::Paths) -> Self {
+        paths.local_server().map_or(Self::FirstContact, Self::Local)
+    }
+
+    // Recovery may name a server from an untrusted sealed file. Check it
+    // before acquiring a service ticket as well as before connecting.
+    fn local_server(&self, name: &str) -> Result<Option<&crate::paths::LocalServer>, NetError> {
+        match self {
+            Self::Local(local) if local.public.servers[0] == name => Ok(Some(local)),
+            Self::Local(_) => Err(NetError::Other(format!(
+                "{name} is not the selected local server"
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn gss_target(&self, server: &str) -> Result<String, NetError> {
+        Ok(match self.local_server(server)? {
+            Some(local) => format!("ipa-ku/{server}@{}", local.public.realm),
+            None => format!("ipa-ku@{server}"),
+        })
+    }
 }
 
 /// A transport error, classified for failover.
@@ -71,7 +100,7 @@ fn install_provider() {
 
 fn tls_config(trust: &Trust) -> Result<rustls::ClientConfig, NetError> {
     let ca = match trust {
-        Trust::FirstContact => None,
+        Trust::FirstContact | Trust::Local(_) => None,
         Trust::Ca(certs) => Some(certs.as_slice()),
     };
     kuipa_enroll::tls::client_config(ca).map_err(|e| NetError::Other(format!("TLS: {e}")))
@@ -288,13 +317,21 @@ impl Endpoint {
     /// [`NetError::Other`] if the client cannot be built.
     pub fn new(server: &str, trust: &Trust) -> Result<Self, NetError> {
         let name = server;
-        let server = endpoint_override(server).unwrap_or_else(|| server.to_owned());
-        let server = server.as_str();
+        let mapped;
+        let server = if let Some(local) = trust.local_server(name)? {
+            local.endpoint.as_str()
+        } else {
+            mapped = endpoint_override(name);
+            mapped.as_deref().unwrap_or(name)
+        };
         let mut builder = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60));
         let base = if let Some(path) = server.strip_prefix("unix:") {
-            builder = builder.unix_socket(path);
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .unix_socket(path);
             "http://localhost/ipa/ku/".to_owned()
         } else if server.contains("://") {
             format!("{}/ipa/ku/", server.trim_end_matches('/'))
@@ -324,7 +361,7 @@ impl Endpoint {
             %base,
             tls = match (base.starts_with("https://"), trust) {
                 (false, _) => "none",
-                (true, Trust::FirstContact) => "first contact: any certificate",
+                (true, Trust::FirstContact | Trust::Local(_)) => "first contact: any certificate",
                 (true, Trust::Ca(_)) => "verified against the IPA CA",
             },
             "endpoint"

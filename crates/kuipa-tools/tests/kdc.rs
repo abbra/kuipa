@@ -820,13 +820,13 @@ fn daily_session(world: &Scenario, alice: &Alice) {
         .unlock("daily", b"correct horse", Session::Online)
         .unwrap();
     assert!(started["session_until"].as_u64().is_some(), "{started}");
-    assert!(SealClient::in_session(&note));
+    assert!(client.in_session(&note));
     // In the session neither the passphrase nor Alice's ticket is used:
     // Bob's ticket next to it changes nothing.
     assert_eq!(client.open(&note, None).unwrap().as_ref(), b"daily note");
     assert_eq!(as_bob.open(&note, None).unwrap().as_ref(), b"daily note");
     client.lock("daily").unwrap();
-    assert!(!SealClient::in_session(&note));
+    assert!(!client.in_session(&note));
     assert!(client.open(&note, None).is_err(), "locked");
     assert_eq!(
         client.open(&note, Some(b"correct horse")).unwrap().as_ref(),
@@ -871,7 +871,7 @@ fn offline_session(world: &Scenario, alice: &Alice) {
         .unlock("travel", b"correct horse", Session::Offline)
         .unwrap();
     assert_eq!(started["offline"], true);
-    assert!(SealClient::in_session(&pass));
+    assert!(client.in_session(&pass));
     assert_eq!(client.open(&pass, None).unwrap().as_ref(), b"boarding pass");
     client.lock("travel").unwrap();
     assert!(client.open(&pass, None).is_err(), "locked");
@@ -1546,7 +1546,7 @@ fn token_device(world: &Scenario, alice: &Alice) {
             "no key file: the key stays on the token"
         );
         let sealed = client.seal("token", b"on the token").unwrap();
-        assert!(SealClient::needs_secret(&sealed));
+        assert!(client.needs_secret(&sealed));
         assert_eq!(
             client.open(&sealed, Some(b"1234")).unwrap().as_ref(),
             b"on the token"
@@ -1597,7 +1597,7 @@ fn passkeys(world: &Scenario, alice: &Alice) {
     assert_eq!(key.touches(), 2);
     assert!(home.passkey_device());
     let note = client.seal("pk", b"behind a passkey").unwrap();
-    assert!(SealClient::needs_secret(&note));
+    assert!(client.needs_secret(&note));
     assert!(client.needs_passkey(&note));
     // Opening takes two touches, the device key's and the factor's, and
     // the device's PIN serves for both.
@@ -1656,7 +1656,7 @@ fn passkeys(world: &Scenario, alice: &Alice) {
     };
     client.create("pk-classic", policy).unwrap();
     let note = client.seal("pk-classic", b"classic").unwrap();
-    assert!(!SealClient::needs_secret(&note));
+    assert!(!client.needs_secret(&note));
     assert_eq!(client.open(&note, None).unwrap().as_ref(), b"classic");
     assert_eq!(classic.touches(), 1);
     // Bob's ticket with Alice's passkey: the passkey must be the ticket

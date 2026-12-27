@@ -34,7 +34,7 @@ const MAX_AUDIT_PAGES: usize = 64;
 /// [`Error`] when the server cannot be reached or answers nothing for
 /// the anchor.
 pub fn claim_log(server: &str, anchor: &str, from: u64) -> Result<Value, Error> {
-    let endpoint = Endpoint::new(server, &Trust::FirstContact)?;
+    let endpoint = Endpoint::new(server, &Trust::public(&Paths::from_env(None)?))?;
     let anchor: tang_pqc::Thumbprint = anchor.parse().map_err(|_| "bad anchor thumbprint")?;
     let page = endpoint.claim_log(&anchor, from)?;
     Ok(json!({
@@ -71,9 +71,9 @@ pub fn coverage(
     server: &str,
     given: &[(tang_pqc::Thumbprint, u64, merkle::Hash)],
 ) -> Result<Value, Error> {
-    let endpoint = Endpoint::new(server, &Trust::FirstContact)?;
+    let paths = Paths::from_env(None)?;
+    let endpoint = Endpoint::new(server, &Trust::public(&paths))?;
     let pins: Vec<paths::Pin> = if given.is_empty() {
-        let paths = Paths::from_env();
         paths::read_anchor_pins(&paths.anchors()).map_err(|e| {
             format!("no pinned heads given and none on this host (--pinned-head, or run on an enrolled host): {e}")
         })?
@@ -262,8 +262,9 @@ struct ServerView {
 pub fn split_view(servers: &[String]) -> Result<Value, Error> {
     let now = SystemTime::now();
     let mut views = Vec::new();
+    let paths = Paths::from_env(None)?;
     for server in servers {
-        let endpoint = Endpoint::new(server, &Trust::FirstContact)?;
+        let endpoint = Endpoint::new(server, &Trust::public(&paths))?;
         // The plain advertisement names the realm's anchors; the
         // anchor log answers their current heads.
         let adv = endpoint.advertisement(&[])?;
@@ -567,9 +568,10 @@ pub fn tlog(
     witnesses: &[tang_pqc::VerifyingKey],
     state: Option<&std::path::Path>,
 ) -> Result<Value, Error> {
-    let endpoint = Endpoint::new(server, &Trust::FirstContact)?;
+    let paths = Paths::from_env(None)?;
+    let endpoint = Endpoint::new(server, &Trust::public(&paths))?;
     let policy = Policy::from_system()?;
-    let (log, key) = advertised_log(&endpoint, anchors, &policy)?;
+    let (log, key) = advertised_log(&paths, &endpoint, anchors, &policy)?;
     let report = |state: String, extra: Value| {
         let mut v = json!({ "server": server, "log": log.to_string(), "state": state });
         if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
@@ -620,12 +622,13 @@ pub fn tlog(
 /// The log of the server whose advertisement verifies against `anchors`
 /// (the host's pinned ones when none are given), and its signing key.
 pub(crate) fn advertised_log(
+    paths: &Paths,
     endpoint: &Endpoint,
     anchors: &[tang_pqc::Thumbprint],
     policy: &Policy,
 ) -> Result<(kuipa_enroll::tlog::LogId, tang_pqc::VerifyingKey), Error> {
     let anchors = if anchors.is_empty() {
-        paths::read_anchors(&Paths::from_env())
+        paths::read_anchors(paths)
             .map_err(|e| format!("no anchors given and none pinned on this host (--anchor): {e}"))?
     } else {
         anchors.to_vec()
@@ -637,7 +640,16 @@ pub(crate) fn advertised_log(
         .and_then(|d| d.claim().ok())
         .ok_or("the advertisement carries no delegation")?
         .realm;
-    let verified = VerifiedRealm::verify(&adv, &realm, &anchors, policy, SystemTime::now())?;
+    let verified = VerifiedRealm::verify(
+        &adv,
+        paths.local_realm().unwrap_or(&realm),
+        &anchors,
+        policy,
+        SystemTime::now(),
+    )?;
+    if paths.local_realm().is_some() && verified.server() != endpoint.name() {
+        return Err("the log is not from the selected local server".into());
+    }
     let key = verified
         .signing_key()
         .ok_or("the advertisement carries no signing key")?

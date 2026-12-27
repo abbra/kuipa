@@ -135,7 +135,10 @@ pub fn hostname() -> Result<String, Error> {
         .to_owned())
 }
 
-pub(crate) fn ca_trust(paths: &Paths) -> Result<Trust, Error> {
+pub(crate) fn host_trust(paths: &Paths) -> Result<Trust<'_>, Error> {
+    if let Some(local) = paths.local_server() {
+        return Ok(Trust::Local(local));
+    }
     let certs = synta_certificate::pem_to_der(&paths::read(paths.ca())?);
     if certs.is_empty() {
         return Err(format!("no certificates in {}", paths.ca().display()).into());
@@ -263,6 +266,9 @@ pub(crate) fn verified(
         tracing::debug!(server = %server, "advertisement rejected: {e}");
         format!("advertisement: {e}")
     })?;
+    if matches!(trust, Trust::Local(_)) && advertisement.server() != server {
+        return Err("advertisement is not from the selected local server".into());
+    }
     trace_advertisement(server, &advertisement);
     for (old, new) in advertisement.succeeded() {
         tracing::debug!(server = %server, "pinned anchor {old} was rotated: succeeded by {new}");
@@ -466,6 +472,7 @@ fn trace_enrollment(server: &str, e: &Enrollment) {
 /// A Kerberos-authenticated request of `op` for `fqdn`, sealed to `adv`.
 pub(crate) fn kerberos_request(
     adv: &VerifiedRealm,
+    trust: &Trust,
     op: Operation,
     fqdn: &str,
     cred: &GssClientCred,
@@ -473,7 +480,7 @@ pub(crate) fn kerberos_request(
     extra: &[u8],
 ) -> Result<(Request, PendingJoin), Error> {
     let p = Prepared::new(adv, op, fqdn, AuthType::Kerberos, &Enctype::DEFAULT)?;
-    let target = format!("ipa-ku@{}", adv.server());
+    let target = trust.gss_target(adv.server())?;
     let (token, binding) = gss_token(cred, &target, &p.channel_binding()?)?;
     Ok(p.with_kerberos(binding)
         .seal(&token, registrations, extra)?)
@@ -1514,7 +1521,7 @@ pub fn rotate_keys(paths: &Paths, protect: Option<(Holder, Option<&str>)>) -> Re
     let holder = protect.map_or(state.holder, |(h, _)| h);
     let host = HostPins::load(&paths.anchors())?;
     let known = host.epoch;
-    let trust = ca_trust(paths)?;
+    let trust = host_trust(paths)?;
     let principal = Principal::host(&state.fqdn, &state.realm);
     let keytab_path = live_keytab(paths, &state);
     let old = fs::read(&keytab_path)
@@ -1566,6 +1573,7 @@ pub fn rotate_keys(paths: &Paths, protect: Option<(Holder, Option<&str>)>) -> Re
         |adv| {
             kerberos_request(
                 adv,
+                &trust,
                 Operation::Rekey,
                 &state.fqdn,
                 &cred,
@@ -1664,7 +1672,9 @@ pub fn complete(paths: &Paths) -> Result<Value, Error> {
 }
 
 /// Send escrow recovery requests to the servers a sealed object names.
-fn recover(trust: &Trust) -> impl FnMut(&str, &EscrowRequest) -> Option<RecoveryResponse> + '_ {
+fn recover<'a>(
+    trust: &'a Trust<'_>,
+) -> impl FnMut(&str, &EscrowRequest) -> Option<RecoveryResponse> + 'a {
     move |server, request| {
         tracing::debug!(
             server = %server,
@@ -1711,8 +1721,9 @@ fn unseal_failed(e: kuipa_enroll::Error, what: &str) -> Error {
 /// if this host's TPM does not open its share.
 pub fn unseal(paths: &Paths) -> Result<Keytab, Error> {
     let sealed = Sealed::from_bytes(&paths::read(paths.sealed())?)?;
+    paths.check_sealed_realm(sealed.principal().realm())?;
     let share = open_tpm_share(&sealed, "the sealed keytab")?;
-    let trust = ca_trust(paths)?;
+    let trust = host_trust(paths)?;
     sealed
         .unseal(recover(&trust), share.as_ref().map(AsRef::as_ref))
         .map_err(|e| unseal_failed(e, "the keytab"))
@@ -1728,9 +1739,10 @@ pub fn unseal(paths: &Paths) -> Result<Keytab, Error> {
 pub fn unseal_file(paths: &Paths, sealed: &Path) -> Result<SecretBuf, Error> {
     let what = sealed.display().to_string();
     let sealed = Sealed::from_bytes(&paths::read(sealed)?)?;
+    paths.check_sealed_realm(sealed.principal().realm())?;
     let share = open_tpm_share(&sealed, &what)?;
     let share = share.as_ref().map(AsRef::as_ref);
-    let trust = ca_trust(paths)?;
+    let trust = host_trust(paths)?;
     match sealed.kind() {
         Kind::Keytab => sealed.unseal_mit(recover(&trust), share),
         Kind::File => sealed.unseal_contents(recover(&trust), share),
@@ -1816,6 +1828,9 @@ pub enum Target {
 /// Any error; the plaintext stays until a test unseal succeeded.
 pub fn protect(paths: &Paths, target: &Target, tpm: Option<&str>) -> Result<Value, Error> {
     match target {
+        Target::Host if paths.local_realm().is_some() => {
+            Err("a local client realm has no IPA host keytab: specify --keytab".into())
+        }
         Target::Host => protect_host(paths, tpm),
         Target::Keytab(path) => protect_other(paths, Contents::Keytab, path, None, tpm),
         Target::File { path, keytab } => {
@@ -1856,7 +1871,7 @@ pub fn keys_fetch(paths: &Paths, name: &str, alg: Option<&str>) -> Result<Vec<u8
     };
     let host = HostPins::load(&paths.anchors())?;
     let known = host.epoch;
-    let trust = ca_trust(paths)?;
+    let trust = host_trust(paths)?;
     let principal = Principal::host(&state.fqdn, &state.realm);
     let cred = GssClientCred::from_client_keytab(
         paths.keytab().to_str().ok_or("non-UTF-8 keytab path")?,
@@ -1870,7 +1885,17 @@ pub fn keys_fetch(paths: &Paths, name: &str, alg: Option<&str>) -> Result<Vec<u8
         (&state.realm, host.windows.pinned()),
         known,
         Operation::Keys,
-        |adv| kerberos_request(adv, Operation::Keys, &state.fqdn, &cred, &[], &extra),
+        |adv| {
+            kerberos_request(
+                adv,
+                &trust,
+                Operation::Keys,
+                &state.fqdn,
+                &cred,
+                &[],
+                &extra,
+            )
+        },
         |pending, response, adv| Ok(pending.finish_keys(response, adv)?),
     )?;
     tracing::debug!(
@@ -1946,7 +1971,7 @@ fn register(
 ) -> Result<String, Error> {
     let host = HostPins::load(&paths.anchors())?;
     let known = host.epoch;
-    let trust = ca_trust(paths)?;
+    let trust = host_trust(paths)?;
     let cred = GssClientCred::from_client_keytab(
         keytab.to_str().ok_or("non-UTF-8 keytab path")?,
         Some(&params.principal.to_string()),
@@ -1969,6 +1994,7 @@ fn register(
         |adv| {
             kerberos_request(
                 adv,
+                &trust,
                 Operation::Register,
                 &state.fqdn,
                 &cred,
@@ -2039,6 +2065,9 @@ fn protect_other(
         (Contents::Keytab, _, _) => path.clone(),
         (Contents::File, Some(i), None) => state.protected[i].keytab.clone(),
         (Contents::File, _, Some(k)) => absolute(k)?,
+        (Contents::File, None, None) if paths.local_realm().is_some() => {
+            return Err("specify --keytab for the principal protecting this file".into());
+        }
         (Contents::File, None, None) => paths.keytab(),
     };
     let keytab_bytes;
@@ -2060,7 +2089,7 @@ fn protect_other(
     };
 
     let host = HostPins::load(&paths.anchors())?;
-    let trust = ca_trust(paths)?;
+    let trust = host_trust(paths)?;
     let servers = all_servers(&state, &trust, &host);
     let refs: Vec<_> = servers.iter().collect();
     let (sealer, registrations) = Sealer::prepare(&principal, kind_of(contents), &refs)?;
@@ -2211,9 +2240,13 @@ fn unprotect_other(paths: &Paths, path: &Path) -> Result<Value, Error> {
 ///
 /// I/O errors.
 pub fn status(paths: &Paths) -> Result<Value, Error> {
-    let Ok(state) = State::load(paths) else {
-        let prepared = paths.recipient().exists() || paths.recipient_tpm().exists();
-        return Ok(json!({ "enrolled": false, "prepared": prepared }));
+    let state = match State::load(paths) {
+        Ok(state) => state,
+        Err(e) if paths.local_realm().is_some() => return Err(e),
+        Err(_) => {
+            let prepared = paths.recipient().exists() || paths.recipient_tpm().exists();
+            return Ok(json!({ "enrolled": false, "prepared": prepared }));
+        }
     };
     let keytab = fs::read(live_keytab(paths, &state))
         .ok()
@@ -2237,7 +2270,7 @@ pub fn status(paths: &Paths) -> Result<Value, Error> {
             })
         })
         .collect();
-    Ok(json!({
+    let mut result = json!({
         "enrolled": true,
         "realm": state.realm,
         "principal": Principal::host(&state.fqdn, &state.realm).to_string(),
@@ -2258,7 +2291,11 @@ pub fn status(paths: &Paths) -> Result<Value, Error> {
             "ml_kem_768": tang_pqc::KemAlg::MlKem768.allowed_by_system().unwrap_or(false),
             "ml_kem_1024": tang_pqc::KemAlg::MlKem1024.allowed_by_system().unwrap_or(false),
         },
-    }))
+    });
+    if let Some(local) = paths.local_server() {
+        result["endpoint"] = json!(local.endpoint);
+    }
+    Ok(result)
 }
 
 /// One reachable server's health row: the age of its claim and vouch,
@@ -2311,9 +2348,7 @@ pub fn check(paths: &Paths, only: &[String]) -> Result<Value, Error> {
     // §2 are enforced here, not left to what the server happens to serve.
     let host = HostPins::load(&paths.anchors())?;
     let known = host.epoch;
-    let trust = ca_trust(paths)?;
-    let principal = Principal::host(&state.fqdn, &state.realm).to_string();
-    let keytab_path = live_keytab(paths, &state);
+    let trust = host_trust(paths)?;
     let mut problems = Vec::new();
     let mut servers = Vec::new();
     let mut advanced = None;
@@ -2360,24 +2395,30 @@ pub fn check(paths: &Paths, only: &[String]) -> Result<Value, Error> {
             )
         })?;
     }
-    let refreshed = if servers.iter().any(|s| s["ok"] == Value::Bool(true)) {
-        refresh_after_check(paths, &state, only, &trust, advanced.or(known))
-    } else {
-        // Nothing verified: nothing to refresh from.
-        json!(false)
-    };
-    let kinit = keytab_path
-        .to_str()
-        .ok_or("non-UTF-8 keytab path")
-        .map_err(Error::from)
-        .and_then(|p| {
-            GssClientCred::from_client_keytab(p, Some(&principal), None).map_err(Error::from)
-        });
-    if let Err(e) = &kinit {
-        problems.push(format!(
-            "cannot get a ticket with the host keys ({e}): run `kuipa rotate-keys` or re-enroll"
-        ));
-    }
+    let refreshed =
+        if paths.local_realm().is_none() && servers.iter().any(|s| s["ok"] == Value::Bool(true)) {
+            refresh_after_check(paths, &state, only, &trust, advanced.or(known))
+        } else {
+            // Nothing verified: nothing to refresh from.
+            json!(false)
+        };
+    let kinit = paths.local_realm().is_none().then(|| {
+        let principal = Principal::host(&state.fqdn, &state.realm).to_string();
+        let keytab = live_keytab(paths, &state);
+        let cred = keytab
+            .to_str()
+            .ok_or("non-UTF-8 keytab path")
+            .map_err(Error::from)
+            .and_then(|p| {
+                GssClientCred::from_client_keytab(p, Some(&principal), None).map_err(Error::from)
+            });
+        if let Err(e) = &cred {
+            problems.push(format!(
+                "cannot get a ticket with the host keys ({e}): run `kuipa rotate-keys` or re-enroll"
+            ));
+        }
+        cred.is_ok()
+    });
     if state.holder != Holder::None
         && let Err(e) = unseal(paths)
     {
@@ -2399,7 +2440,7 @@ pub fn check(paths: &Paths, only: &[String]) -> Result<Value, Error> {
         }
     }
     Ok(
-        json!({ "ok": problems.is_empty(), "servers": servers, "kinit": kinit.is_ok(), "pins_refreshed": refreshed, "problems": problems }),
+        json!({ "ok": problems.is_empty(), "servers": servers, "kinit": kinit, "pins_refreshed": refreshed, "problems": problems }),
     )
 }
 /// `kuipa check`'s pins refresh, as its output reports it.  The refresh
@@ -2454,7 +2495,7 @@ fn refresh_pins(
         (&state.realm, host.windows.pinned()),
         known,
         Operation::Pins,
-        |adv| kerberos_request(adv, Operation::Pins, &state.fqdn, &cred, &[], &[]),
+        |adv| kerberos_request(adv, trust, Operation::Pins, &state.fqdn, &cred, &[], &[]),
         |pending, response, adv| Ok(pending.finish_pins(response, adv)?),
     )?;
     let heads = answer
@@ -3211,7 +3252,7 @@ pub fn trusted_realms(paths: &Paths) -> Result<Value, Error> {
     // This host's own pins, windows and freezes included: the fetch of
     // its own realm is verified under them like any other (§1.4, §2).
     let windows = paths::pinned_windows(&paths.anchors())?;
-    let trust = ca_trust(paths)?;
+    let trust = host_trust(paths)?;
     let mut skipped = Vec::new();
     let own = state
         .servers
@@ -3313,7 +3354,7 @@ pub fn leave(paths: &Paths) -> Result<Value, Error> {
     // The kept advertisements are only a cache: gone with the rest, the
     // host's and, if it kept them in its own directory, the caller's.
     // Other users' directories are theirs.
-    let user = crate::seal::UserPaths::from_env().map(|u| u.advertisements());
+    let user = crate::seal::UserPaths::from_env(paths).map(|u| u.advertisements());
     for dir in std::iter::once(paths.advertisements()).chain(user.ok()) {
         match fs::remove_dir_all(dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

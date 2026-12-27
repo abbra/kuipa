@@ -84,7 +84,7 @@ pub fn request(host: &Paths, ccache: Option<&str>, asked: &Request) -> Result<Ve
     let public = PublicState::load(host)?;
     let pinned = flows::HostPins::load(&host.anchors())?;
     let known = pinned.epoch;
-    let trust = flows::ca_trust(host)?;
+    let trust = flows::host_trust(host)?;
     let cred = match ccache {
         Some(name) => GssClientCred::from_named_ccache(name)?,
         None => GssClientCred::ambient()?,
@@ -96,7 +96,17 @@ pub fn request(host: &Paths, ccache: Option<&str>, asked: &Request) -> Result<Ve
         (&public.realm, pinned.windows.pinned()),
         known,
         Operation::Sign,
-        |adv| flows::kerberos_request(adv, Operation::Sign, &public.fqdn, &cred, &[], &extra),
+        |adv| {
+            flows::kerberos_request(
+                adv,
+                &trust,
+                Operation::Sign,
+                &public.fqdn,
+                &cred,
+                &[],
+                &extra,
+            )
+        },
         |pending, response, adv| Ok(pending.finish_sign(response, adv, asked)?),
     )?;
     Ok(bundles)
@@ -109,7 +119,10 @@ pub fn request(host: &Paths, ccache: Option<&str>, asked: &Request) -> Result<Ve
 ///
 /// The host is not enrolled, or its pins are unreadable.
 pub fn host_pins(host: &Paths) -> Result<(String, Vec<tang_pqc::Thumbprint>), Error> {
-    Ok((PublicState::load(host)?.realm, paths::read_anchors(host)?))
+    Ok((
+        PublicState::load(host)?.into_owned().realm,
+        paths::read_anchors(host)?,
+    ))
 }
 
 /// `kuipa sign verify`: check `file` against its bundle (`signature`,

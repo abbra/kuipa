@@ -96,7 +96,16 @@ impl UserPaths {
     /// # Errors
     ///
     /// Without any of those variables or `$HOME`.
-    pub fn from_env() -> Result<Self, Error> {
+    pub fn from_env(host: &Paths) -> Result<Self, Error> {
+        let mut user = Self::base_dir()?;
+        if let Some(realm) = host.local_realm() {
+            user.dir.push("realms");
+            user.dir.push(realm);
+        }
+        Ok(user)
+    }
+
+    fn base_dir() -> Result<Self, Error> {
         #[cfg(feature = "testing")]
         if let Some(d) = THREAD_USER_DIR.with_borrow(Clone::clone) {
             return Ok(Self::new(d));
@@ -258,10 +267,6 @@ impl UserPaths {
         let d = std::env::var_os("XDG_RUNTIME_DIR")
             .ok_or("no $XDG_RUNTIME_DIR to keep a session in (it must not touch a disk)")?;
         Ok(PathBuf::from(d).join("kuipa"))
-    }
-
-    fn session(id: &kuipa_enroll::escrow::SealId) -> Result<PathBuf, Error> {
-        Ok(Self::runtime()?.join("sessions").join(id.to_string()))
     }
 
     /// Write `data` (0600) in the directory, kept at 0700.
@@ -732,7 +737,7 @@ impl<'a> SealClient<'a> {
         }
     }
 
-    fn public(&self) -> Result<PublicState, Error> {
+    fn public(&self) -> Result<std::borrow::Cow<'_, PublicState>, Error> {
         PublicState::load(self.host)
     }
 
@@ -765,7 +770,7 @@ impl<'a> SealClient<'a> {
         // and a frozen pin must not fall back to a signature here.
         let pinned = flows::HostPins::load(&self.host.anchors())?;
         let known = pinned.epoch;
-        let trust = flows::ca_trust(self.host)?;
+        let trust = flows::host_trust(self.host)?;
         let cred = self.cred()?;
         let me = cred.principal_name();
         let (reply, _) = flows::exchange_with(
@@ -782,7 +787,7 @@ impl<'a> SealClient<'a> {
                     AuthType::Kerberos,
                     &Enctype::DEFAULT,
                 )?;
-                let target = format!("ipa-ku@{}", adv.server());
+                let target = trust.gss_target(adv.server())?;
                 let cb = p.channel_binding()?;
                 let extra = make(&cb)?;
                 let (token, binding) = flows::gss_token(&cred, &target, &cb)?;
@@ -853,7 +858,7 @@ impl<'a> SealClient<'a> {
             (true, Some(r)) => r.open(key.as_device(), session.seal_id())?,
             (true, None) => return Err("the server released no session keys".into()),
         };
-        let path = UserPaths::session(session.seal_id())?;
+        let path = self.session(session.seal_id())?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
             for d in [dir, dir.parent().unwrap_or(dir)] {
@@ -891,7 +896,7 @@ impl<'a> SealClient<'a> {
             .ok_or_else(|| format!("no seal {name:?} known here"))?
             .seal()
             .id;
-        paths::remove(&UserPaths::session(&id)?)?;
+        paths::remove(&self.session(&id)?)?;
         Ok(json!({ "locked": name }))
     }
 
@@ -1002,7 +1007,7 @@ impl<'a> SealClient<'a> {
         let Some(id) = seal_of(sealed) else {
             return false;
         };
-        if Self::session_for(&id).is_some() {
+        if self.session_for(&id).is_some() {
             return false;
         }
         let stored = self.stored_by_id(&id).or_else(|| {
@@ -1035,9 +1040,18 @@ impl<'a> SealClient<'a> {
             .is_none_or(|c| c.info.user_verification)
     }
 
+    fn session(&self, id: &kuipa_enroll::escrow::SealId) -> Result<PathBuf, Error> {
+        let mut dir = UserPaths::runtime()?;
+        if let Some(realm) = self.host.local_realm() {
+            dir.push("realms");
+            dir.push(realm);
+        }
+        Ok(dir.join("sessions").join(id.to_string()))
+    }
+
     /// The live session of seal `id`, if any; an ended one is removed.
-    fn session_for(id: &kuipa_enroll::escrow::SealId) -> Option<LiveSession> {
-        let path = UserPaths::session(id).ok()?;
+    fn session_for(&self, id: &kuipa_enroll::escrow::SealId) -> Option<LiveSession> {
+        let path = self.session(id).ok()?;
         let bytes = SecretBuf::new(fs::read(&path).ok()?);
         let parsed = (|| -> Result<_, Error> {
             let mut r = Reader::new(bytes.as_ref(), SESSION_FILE_MAGIC, "session")?;
@@ -1067,7 +1081,7 @@ impl<'a> SealClient<'a> {
     /// token's PIN: the file has device shares, and no session holds the
     /// key unwrapped.
     #[must_use]
-    pub fn needs_secret(sealed: &[u8]) -> bool {
+    pub fn needs_secret(&self, sealed: &[u8]) -> bool {
         let has_devices = if sealed.starts_with(b"IPUS") {
             true
         } else {
@@ -1075,14 +1089,14 @@ impl<'a> SealClient<'a> {
         };
         has_devices
             && seal_of(sealed)
-                .and_then(|v| Self::session_for(&v))
+                .and_then(|v| self.session_for(&v))
                 .is_none_or(|l| l.key.is_none())
     }
 
     /// Whether `sealed` can open in a live session, without a passphrase.
     #[must_use]
-    pub fn in_session(sealed: &[u8]) -> bool {
-        let Some(live) = seal_of(sealed).and_then(|v| Self::session_for(&v)) else {
+    pub fn in_session(&self, sealed: &[u8]) -> bool {
+        let Some(live) = seal_of(sealed).and_then(|v| self.session_for(&v)) else {
             return false;
         };
         if sealed.starts_with(b"IPUS") {
@@ -1139,7 +1153,7 @@ impl<'a> SealClient<'a> {
         let state_path = self
             .user
             .seals()
-            .join(format!("{}.tlog", local_name(name, &self.public()?.realm)?));
+            .join(format!("{}.tlog", local_name(name, &public.realm)?));
         let mut state: BTreeMap<String, Watched> = match fs::read(&state_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| format!("{}: {e}", state_path.display()))?,
@@ -1246,7 +1260,7 @@ impl<'a> SealClient<'a> {
 
         let pinned = flows::HostPins::load(&self.host.anchors())?;
         let known = pinned.epoch;
-        let trust = flows::ca_trust(self.host)?;
+        let trust = flows::host_trust(self.host)?;
         let cred = self.cred()?;
         let policy = tang_pqc::Policy::from_system()?;
         let deployment = Deployment::servers(&[server.to_owned()]);
@@ -1266,7 +1280,15 @@ impl<'a> SealClient<'a> {
                 known,
                 Operation::Tlog,
                 |adv| {
-                    flows::kerberos_request(adv, Operation::Tlog, &public.fqdn, &cred, &[], &extra)
+                    flows::kerberos_request(
+                        adv,
+                        &trust,
+                        Operation::Tlog,
+                        &public.fqdn,
+                        &cred,
+                        &[],
+                        &extra,
+                    )
                 },
                 |pending, response, adv| Ok(pending.finish_tlog(response, adv, &policy)?),
             )?;
@@ -1362,7 +1384,7 @@ impl<'a> SealClient<'a> {
         // §2): these advertisements are what sealing trusts.
         let pinned = flows::HostPins::load(&self.host.anchors())?;
         let known = pinned.epoch;
-        let trust = flows::ca_trust(self.host)?;
+        let trust = flows::host_trust(self.host)?;
         let now = tang_pqc::now();
         let mut cache = Vec::new();
         let mut verified = Vec::new();
@@ -1416,6 +1438,11 @@ impl<'a> SealClient<'a> {
                     at,
                 )
                 .ok()
+                .filter(|adv| {
+                    self.host
+                        .local_server()
+                        .is_none_or(|s| s.public.servers[0] == adv.server())
+                })
             })
             .collect())
     }
@@ -1580,7 +1607,7 @@ impl<'a> SealClient<'a> {
         let public = self.public()?;
         let registered = self.op(&SealOp::AddDevice {
             name: name.into(),
-            label: public.fqdn,
+            label: public.into_owned().fqdn,
             kind,
             alg: key.public().alg().id(),
             key: tang_pqc::b64::encode(key.public().as_bytes()),
@@ -2479,7 +2506,8 @@ impl<'a> SealClient<'a> {
             return self.open_offline(sealed, passphrase);
         }
         let file = SealedFile::from_bytes(sealed)?;
-        let session = Self::session_for(file.seal_id());
+        self.host.check_sealed_realm(file.principal().realm())?;
+        let session = self.session_for(file.seal_id());
         let unwrapped;
         let device: Option<&dyn DeviceKey> = if let Some(k) =
             session.as_ref().and_then(|l| l.key.as_ref())
@@ -2503,7 +2531,7 @@ impl<'a> SealClient<'a> {
                 .device_for(&file.devices(), passphrase, self.authenticator)?;
             Some(unwrapped.as_device())
         };
-        let trust = flows::ca_trust(self.host)?;
+        let trust = flows::host_trust(self.host)?;
         // A passkey only when the seal asks for one: each takes a touch.
         let passkey_info = if session.is_none() && self.needs_passkey(sealed) {
             Some(self.passkey_info()?)
@@ -2531,7 +2559,7 @@ impl<'a> SealClient<'a> {
         let cred = self.cred().ok();
         let mut make_token = |server: &str, cb: &[u8; 32]| {
             let cred = cred.as_ref()?;
-            flows::gss_token(cred, &format!("ipa-ku@{server}"), cb)
+            flows::gss_token(cred, &trust.gss_target(server).ok()?, cb)
                 .ok()
                 .map(|(t, _)| t)
         };
@@ -2578,7 +2606,7 @@ impl<'a> SealClient<'a> {
     /// Open a file sealed for offline sessions, here, without a server.
     fn open_offline(&self, sealed: &[u8], passphrase: Option<&[u8]>) -> Result<SecretBuf, Error> {
         let file = SessionSealedFile::from_bytes(sealed)?;
-        let live = Self::session_for(file.seal_id()).ok_or(
+        let live = self.session_for(file.seal_id()).ok_or(
             "this file opens in an offline session: run `kuipa seal unlock SEAL --offline`",
         )?;
         let (_, epoch_key) = live

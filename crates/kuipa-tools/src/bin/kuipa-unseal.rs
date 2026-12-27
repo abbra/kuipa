@@ -49,6 +49,9 @@ timer) refreshes the host keytab's bindings.  Exit status: 0 success, 75 no serv
 could unseal (retry later), 1 error, 2 usage."
 )]
 struct Args {
+    /// Select a local client realm (default: `$KUIPA_REALM`, else IPA).
+    #[arg(long, value_name = "REALM")]
+    client_realm: Option<String>,
     /// Write the keytab to the memfd inherited as file descriptor 3
     /// (`gssproxy keytab_loader`) instead of `/run/ipa/krb5.keytab`.
     #[arg(long, conflicts_with_all = ["all", "out"])]
@@ -111,7 +114,7 @@ fn unseal_one(paths: &Paths, sealed: &Path, dest: Dest<'_>) -> Result<(), Error>
 }
 
 fn run(args: &Args) -> Result<(), Error> {
-    let paths = Paths::from_env();
+    let paths = Paths::from_env(args.client_realm.as_deref())?;
     if args.all {
         flows::unseal_all(&paths)?;
         return Ok(());
