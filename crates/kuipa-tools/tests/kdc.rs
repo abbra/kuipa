@@ -516,7 +516,13 @@ fn protect_other_keytab_and_file(world: &Scenario) -> Copies {
     //    registered outside a rekey, with those principals' keys (§7.5) ──
     let service = format!("HTTP/web1.example.test@{REALM}");
     let http = realm.dir.join("http.keytab");
+    realm.kinit(ADMIN, "Admin123", &world.admin_ccache, None, None);
+    std::fs::write(&http, realm.new_keys(&service)).unwrap();
     let http_keys = realm.new_keys(&service);
+    // A stale keytab must fail acquisition, not borrow admin's ticket.
+    let stale = GssClientCred::from_client_keytab(http.to_str().unwrap(), Some(&service), None)
+        .unwrap_err();
+    assert!(stale.is_preauth_failure(), "{stale:?}");
     std::fs::write(&http, &http_keys).unwrap();
     let as_keytab = Target::Keytab(http.clone());
     let protected = flows::protect(a, &as_keytab, None).unwrap();
