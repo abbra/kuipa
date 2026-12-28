@@ -1972,11 +1972,18 @@ fn register(
     let host = HostPins::load(&paths.anchors())?;
     let known = host.epoch;
     let trust = host_trust(paths)?;
-    let cred = GssClientCred::from_client_keytab(
-        keytab.to_str().ok_or("non-UTF-8 keytab path")?,
-        Some(&params.principal.to_string()),
-        None,
-    )?;
+    let path = keytab.to_str().ok_or("non-UTF-8 keytab path")?;
+    let principal = params.principal.to_string();
+    let acquire = || GssClientCred::from_client_keytab(path, Some(&principal), None);
+    let cred = match acquire() {
+        // Immediately after ipa-getkeytab a replica KDC may still have the
+        // old keys. Retry preauthentication once, before sending anything.
+        Err(e) if e.is_preauth_failure() => {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            acquire()?
+        }
+        result => result?,
+    };
     let extra = params.to_bytes()?;
     tracing::debug!(
         "registering {} {:?} binding(s) for {}, retiring {}",

@@ -110,6 +110,15 @@ pub enum GssError {
 }
 
 impl GssError {
+    /// Did the KDC or the MIT client reject preauthentication?
+    #[must_use]
+    pub fn is_preauth_failure(&self) -> bool {
+        const KRB5KDC_ERR_PREAUTH_FAILED: i32 = -1_765_328_360;
+        const KRB5_PREAUTH_FAILED: i32 = -1_765_328_174;
+        matches!(self, Self::Gss { minor, .. } if cfg!(mit_kerberos)
+            && matches!(minor.cast_signed(), KRB5KDC_ERR_PREAUTH_FAILED | KRB5_PREAUTH_FAILED))
+    }
+
     /// A failed GSS-API call `op`, with the status codes rendered; logged
     /// once here for every caller.
     pub(crate) fn gss(op: &'static str, major: OmUint32, minor: OmUint32) -> Self {
