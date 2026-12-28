@@ -873,6 +873,10 @@ unsafe extern "C" {
         output_name: *mut GssNameT,
     ) -> OmUint32;
 
+    /// MIT's singleton Kerberos V5 mechanism set.
+    #[cfg(mit_kerberos)]
+    pub(crate) static gss_mech_set_krb5: GssOidSetT;
+
     /// Acquire server credentials from a credential store (RFC 5587).
     /// Pass a `GssKeyValueSetDesc` with `{"keytab", "/path"}` to select the keytab.
     #[cfg(mit_kerberos)]
