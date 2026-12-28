@@ -881,15 +881,16 @@ impl GssClientCred {
         let mut actual_mechs: ffi::GssOidSetT = ptr::null_mut();
         let mut time_rec: ffi::OmUint32 = 0;
 
-        // SAFETY: all arguments are valid; desired is a name imported above
-        // or NULL, which lets the library choose; output pointers are valid
-        // locals.
+        // An all-mechanism acquisition can succeed for SPNEGO alone after
+        // Kerberos fails. Bare Kerberos would then use the ambient ccache.
+        // SAFETY: MIT owns the static mechanism set; desired is an imported
+        // name or NULL, and the store and outputs live through the call.
         let major = unsafe {
             ffi::gss_acquire_cred_from(
                 &raw mut minor,
                 desired.as_ref().map_or(ptr::null_mut(), |n| n.0),
                 0, // GSS_C_INDEFINITE
-                ffi::GSS_C_NO_OID_SET,
+                ffi::gss_mech_set_krb5,
                 ffi::GSS_C_INITIATE,
                 &raw const cred_store,
                 &raw mut cred_handle,
