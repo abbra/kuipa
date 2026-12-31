@@ -34,8 +34,25 @@ server share, including ticket-only data. TPM protection does not prevent
 rollback of revocations or counters. Keep current backups of the directory
 state and renewed keys too. After TPM loss, stop the service and socket,
 restore the corresponding private JWKs under `/var/lib/kuipad-local` with
-mode 0600, remove `.tpm2` for plaintext recovery and restart the socket.
-Do not replace newer directory records with an old snapshot.
+mode 0600. For plaintext recovery also remove `.tpm2`, write `plaintext` to
+`.protection` and set `"allow_plaintext_keys":true` in the `local` object.
+Then restart the socket. Do not replace newer directory records with an old
+snapshot.
+
+`/var/lib/kuipad-local/.protection` records which protection the keys must
+have. The daemon and its key commands refuse to run if it is missing or
+disagrees with the keys, so losing `.tpm2` cannot go unnoticed. Setup writes
+it. **A host set up before this file existed must add it before upgrading**,
+or the service does not start. Decide from what you expect, not from what is
+on disk. For TPM2-sealed keys, as root:
+
+```sh
+(umask 077; echo tpm2 > /var/lib/kuipad-local/.protection)
+```
+
+For keys kept in plaintext write `plaintext` instead. After the upgrade, not
+before (older versions reject the option), set `"allow_plaintext_keys":true`
+in the `local` object and restart `kuipad-local.service`.
 
 `lkdcctl` configures MIT Kerberos to reach `/run/localkdc/kdc.sock`.
 Clients talk separately to `/run/kuipad-local.sock`; the daemon accepts
@@ -64,7 +81,8 @@ protect the daemon's own keytab, or the files it needs to start.
 Edit `/etc/kuipa/kuipad-local.json` and restart `kuipad-local.service`
 to change the `local` object. `admin_group` names a UNIX group (default:
 no seal administrators), `services` lists exact `service/host@REALM`
-principals (default: none), `limits` and `recovery` set seal limits and
+principals (default: none), `allow_plaintext_keys` accepts keys without TPM2
+sealing (default: false), `limits` and `recovery` set seal limits and
 helpdesk recovery. Changing `key_dir` also requires updating the unit's
 `ReadWritePaths` and file labels. The service uses UID 0 without capabilities
 for complete userdb records. It admits regular users from UID 1000, pins
