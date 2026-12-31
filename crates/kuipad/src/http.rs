@@ -60,6 +60,7 @@ pub struct App {
     // A standalone operation may read, authorize, then replace a complete
     // seal. Keep that sequence together, even if the HTTP caller disconnects.
     local_transaction: Option<std::sync::Mutex<()>>,
+    local: bool,
 }
 
 impl App {
@@ -76,6 +77,7 @@ impl App {
             keys: None,
             ledger: None,
             local_transaction: None,
+            local: false,
         }
     }
 
@@ -143,6 +145,10 @@ fn admit_for(
     if host.is_some_and(|h| !plausible_name(h)) {
         return Err(StatusCode::FORBIDDEN);
     }
+    // The local router charges every request once, before body extraction.
+    if app.local {
+        return Ok(());
+    }
     let source = limit::forwarded_source(headers);
     match host {
         Some(host) => app.limiter.check(host, source.as_deref()),
@@ -179,14 +185,20 @@ impl
 /// Direct clients cannot assert their source via proxy headers.
 pub fn local_router(mut app: App) -> Router {
     app.local_transaction = Some(std::sync::Mutex::new(()));
-    routes(Arc::new(app), true).layer(axum::middleware::from_fn(
-        |axum::extract::ConnectInfo(PeerUid(uid)): axum::extract::ConnectInfo<PeerUid>,
-         mut req: axum::extract::Request,
+    app.local = true;
+    let app = Arc::new(app);
+    routes(app.clone(), true).layer(axum::middleware::from_fn_with_state(
+        app,
+        |State(app): State<Arc<App>>,
+         axum::extract::ConnectInfo(PeerUid(uid)): axum::extract::ConnectInfo<PeerUid>,
+         req: axum::extract::Request,
          next: axum::middleware::Next| async move {
             let Some(uid) = uid else {
                 return StatusCode::FORBIDDEN.into_response();
             };
-            req.headers_mut().insert("x-forwarded-for", uid.into());
+            if app.limiter.check_source(Some(&uid.to_string())).is_err() {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
             next.run(req).await
         },
     ))
