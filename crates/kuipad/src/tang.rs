@@ -69,7 +69,8 @@ impl TangKeys {
     }
 
     fn load(&self) -> Result<Loaded, Error> {
-        let protection = Protection::at(self.key_dir())?;
+        // Load fail-closed: verify every key against the marker before any read.
+        let protection = Protection::checked(self.key_dir())?;
         let mut keys = Loaded::default();
         for (name, retired) in self.files()? {
             let bytes = protection.read(&self.dir.join(&name))?;
