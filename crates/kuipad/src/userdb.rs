@@ -86,10 +86,18 @@ fn query<T: DeserializeOwned>(
     })
 }
 
+fn require_complete<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    if bool::deserialize(input)? {
+        return Err(serde::de::Error::custom("incomplete userdb record"));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Record<T> {
     record: T,
-    incomplete: bool,
+    #[serde(rename = "incomplete", deserialize_with = "require_complete")]
+    _complete: (),
 }
 
 #[derive(Deserialize)]
@@ -117,8 +125,8 @@ pub(crate) struct User {
 impl Record<Account> {
     fn admit(self, name: &str, now: u64) -> Result<Option<User>, Error> {
         let a = self.record;
-        if self.incomplete || a.name != name {
-            return Err("incomplete or aliased userdb account".into());
+        if a.name != name {
+            return Err("aliased userdb account".into());
         }
         if a.uid < 1000
             || a.uid == 65534
@@ -159,6 +167,9 @@ struct Group {
 struct Membership {
     user_name: String,
     group_name: String,
+    // Unlike the user/group methods, GetMemberships normally omits this field.
+    #[serde(default, rename = "incomplete", deserialize_with = "require_complete")]
+    _complete: (),
 }
 
 impl User {
@@ -167,14 +178,14 @@ impl User {
             .pop()
             .ok_or("missing primary group")?
             .record;
-        if primary.gid != self.gid {
+        if primary.gid != self.gid || primary.group_name.is_empty() {
             return Err("wrong primary group".into());
         }
         let mut names = vec![primary.group_name];
         for membership in
             query::<Membership>("GetMemberships", json!({"userName":self.name}), true)?
         {
-            if membership.user_name != self.name {
+            if membership.user_name != self.name || membership.group_name.is_empty() {
                 return Err("mismatched userdb membership".into());
             }
             names.push(membership.group_name);
@@ -191,22 +202,16 @@ mod tests {
 
     #[test]
     fn account_boundaries() {
-        let record = |uid, incomplete, locked| {
+        let record = |uid, locked| {
             serde_json::from_value::<Record<Account>>(json!({
-            "incomplete":incomplete, "record":{"userName":"alice","uid":uid,"gid":1000,"locked":locked,
+            "incomplete":false, "record":{"userName":"alice","uid":uid,"gid":1000,"locked":locked,
             "notBeforeUSec":10,"notAfterUSec":20}
         })).unwrap()
         };
         for uid in [0, 999, 65534] {
-            assert!(
-                record(uid, false, false)
-                    .admit("alice", 10)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(record(uid, false).admit("alice", 10).unwrap().is_none());
         }
-        assert!(record(1000, true, false).admit("alice", 10).is_err());
-        assert!(record(1000, false, false).admit("alias", 10).is_err());
+        assert!(record(1000, false).admit("alias", 10).is_err());
         for (now, lock, denied) in [
             (9, false, true),
             (10, false, false),
@@ -214,7 +219,7 @@ mod tests {
             (20, false, true),
         ] {
             assert_eq!(
-                record(1000, false, lock)
+                record(1000, lock)
                     .admit("alice", now)
                     .unwrap()
                     .unwrap()
@@ -225,12 +230,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_accounts_and_primary_groups_are_errors() {
+        let account = b"{\"parameters\":{\"incomplete\":true,\"record\":{\"userName\":\"a\",\"uid\":1000,\"gid\":1000}}}\0";
+        assert!(
+            replies::<Record<Account>>(&account[..], false)
+                .await
+                .is_err()
+        );
+        let group = b"{\"parameters\":{\"incomplete\":true,\"record\":{\"groupName\":\"g\",\"gid\":1000}}}\0";
+        assert!(replies::<Record<Group>>(&group[..], false).await.is_err());
+        let missing = b"{\"parameters\":{\"record\":{\"groupName\":\"g\",\"gid\":1000}}}\0";
+        assert!(replies::<Record<Group>>(&missing[..], false).await.is_err());
+    }
+
+    #[tokio::test]
     async fn membership_failure_is_not_departure() {
         let partial =
             b"{\"parameters\":{\"userName\":\"a\",\"groupName\":\"g\"},\"continues\":true}\0";
         let failed = b"{\"error\":\"io.systemd.UserDatabase.ServiceNotAvailable\"}\0";
         let absent = b"{\"error\":\"io.systemd.UserDatabase.NoRecordFound\",\"parameters\":{}}\0";
+        let incomplete =
+            b"{\"parameters\":{\"userName\":\"a\",\"groupName\":\"h\",\"incomplete\":true}}\0";
         let last = b"{\"parameters\":{\"userName\":\"a\",\"groupName\":\"h\"}}\0";
+        assert!(
+            replies::<Record<Account>>(&absent[..], false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            replies::<Record<Account>>(&failed[..], false)
+                .await
+                .is_err()
+        );
         assert!(
             replies::<Membership>(&absent[..], true)
                 .await
@@ -239,7 +271,7 @@ mod tests {
         );
         assert!(replies::<Membership>(&failed[..], true).await.is_err());
         assert!(replies::<Membership>(&partial[..], true).await.is_err());
-        for tail in [&failed[..], absent] {
+        for tail in [&failed[..], absent, incomplete] {
             assert!(
                 replies::<Membership>(&[&partial[..], tail].concat()[..], true)
                     .await
