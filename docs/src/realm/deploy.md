@@ -74,15 +74,18 @@ IPA paths. Enrollment in IPA does not migrate local seals.
 
 For unattended escrow, allow the keytab principal in `local.services`
 (for example `HTTP/test.localkdc.site@REALM`), then use `kuipa protect
---keytab FILE` or `kuipa protect --file SECRET --keytab FILE`. Enable
+--keytab FILE` or `kuipa protect --file SECRET --keytab FILE` as root. Enable
 `kuipa-unseal-local@REALM.service` and order consumers after it. Never
 protect the daemon's own keytab, or the files it needs to start.
 
 Edit `/etc/kuipa/kuipad-local.json` and restart `kuipad-local.service`
 to change the `local` object. `admin_group` names a UNIX group (default:
 no seal administrators), `services` lists exact `service/host@REALM`
-principals (default: none), `allow_plaintext_keys` accepts keys without TPM2
-sealing (default: false), `limits` and `recovery` set seal limits and
+principals (default: none), `service_uids` lists the UIDs besides root that
+may use a listed service's ticket, for example
+`{"HTTP/test.localkdc.site@REALM":[48]}` for `kuipa seal` run by Apache
+(default: none), `allow_plaintext_keys` accepts keys without TPM2 sealing (default:
+false), `limits` and `recovery` set seal limits and
 helpdesk recovery. Changing `key_dir` also requires updating the unit's
 `ReadWritePaths` and file labels. The service uses UID 0 without capabilities
 for complete userdb records. It admits regular users from UID 1000, pins
