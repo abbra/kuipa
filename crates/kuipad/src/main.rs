@@ -3,6 +3,7 @@
 //! ```text
 //! kuipad [serve] [--config FILE]
 //! kuipad generate-keys [--config FILE]   create the keys, print the anchor
+//! kuipad retire-local --principal NAME --config FILE  retire a local pin and escrow
 //! kuipad anchor [--config FILE]          print this server's anchor thumbprint
 //! kuipad enrollment-string [--days N] [--head] [--config FILE]
 //!                                                print ipa-ku1:REALM:<anchor>:<expiry>
@@ -127,7 +128,7 @@ fn parse_args() -> Result<Args, Error> {
                 args.flags.push(arg[2..].to_owned());
             }
             "--join-days" | "--escrow-days" | "--days" | "--invitation-file" | "--server"
-            | "--file" | "--domain" | "--code" => {
+            | "--file" | "--domain" | "--code" | "--principal" => {
                 let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 args.options.push((arg[2..].to_owned(), value));
             }
@@ -632,6 +633,10 @@ fn run(args: &Args) -> Result<(), Error> {
             })?;
             Ok(())
         }
+        "retire-local" => kuipad::local::retire_principal(
+            cfg,
+            args.option("principal").ok_or("--principal is required")?,
+        ),
         "generate-keys" => {
             println!("{}", store.generate()?.public().thumbprint());
             Ok(())

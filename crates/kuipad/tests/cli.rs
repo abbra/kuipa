@@ -20,6 +20,7 @@ fn documented_arguments_are_accepted() {
     // Each case is the command and its documented options, as the usage
     // header spells them; none may be refused as unknown.
     for case in [
+        "retire-local --principal alice@LOCAL.TEST",
         "enrollment-string --head",
         "enrollment-string --days 1",
         "rotate-anchor --days 1",
