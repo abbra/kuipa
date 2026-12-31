@@ -32,11 +32,16 @@ write_config() {
 {
   "realm":"$realm", "server":"$server", "domain":"localkdc.site",
   "principal":"$principal", "service":"ipa-ku@$server", "keytab":"$keytab",
-  "listen":"$socket", "key_dir":"$1", "local":{}
+  "listen":"$socket", "key_dir":"$1", "local":$2
 }
 EOF
 }
-write_config "$work/keys" > "$work/config"
+# Generate in plaintext, for the backup: sealed keys are useless after TPM loss.
+# The daemon refuses to generate without a .protection that says so.
+plaintext='{"allow_plaintext_keys":true}'
+install -d -m 0700 "$work/keys"
+printf 'plaintext\n' > "$work/keys/.protection"
+write_config "$work/keys" "$plaintext" > "$work/config"
 anchor=$(/usr/libexec/kuipad generate-keys --config "$work/config")
 /usr/libexec/kuipad tang-keygen --config "$work/config"
 # Plaintext only in /run and on the administrator's offline medium.
@@ -48,10 +53,13 @@ if systemd-creds encrypt --with-key=tpm2 --name=kuipa-key "$work/keys/anchor.jwk
     done
     systemd-creds decrypt --name=kuipa-key --newline=no "$work/sealed/anchor.jwk" - | cmp - "$work/keys/anchor.jwk"
     touch "$work/sealed/.tpm2"
+    printf 'tpm2\n' > "$work/sealed/.protection"
     source_keys=$work/sealed
+    local_config='{}'
 else
     echo 'WARNING: cannot seal with the TPM; keeping private keys on disk' >&2
     source_keys=$work/keys
+    local_config=$plaintext
 fi
 lkdcctl kadmin addprinc -randkey "$principal"
 lkdcctl kadmin ktadd -norandkey -k "$work/keytab" "$principal"
@@ -59,7 +67,7 @@ install -d -m 0755 "$public"
 install -d -m 0700 "$state" "$keys"
 install -m 0600 "$work/keytab" "$keytab"
 cp -R "$source_keys/." "$keys/"
-write_config "$keys" > "$config"
+write_config "$keys" "$local_config" > "$config"
 printf '{"realm":"%s","fqdn":"%s","servers":["%s"],"endpoint":"%s"}\n' \
     "$realm" "$server" "$server" "$socket" > "$state/state.json"
 install -m 0644 "$state/state.json" "$public/realm.json"
