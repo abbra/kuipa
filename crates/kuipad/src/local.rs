@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -88,6 +88,24 @@ impl Account {
     }
 }
 
+fn open_directory(dir: &Path, uid: u32) -> Result<File, Error> {
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
+        return Err(format!(
+            "{} must be a directory owned by UID {uid}, mode 0700",
+            dir.display()
+        )
+        .into());
+    }
+    let file = File::open(dir)?;
+    let opened = file.metadata()?;
+    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err("local directory changed while opening".into());
+    }
+    file.try_lock()?;
+    Ok(file)
+}
+
 struct Store {
     dir: PathBuf,
     realm: String,
@@ -111,8 +129,7 @@ impl Store {
             .mode(0o700)
             .recursive(true)
             .create(&dir)?;
-        let exclusive = File::open(&dir)?;
-        exclusive.try_lock()?;
+        let exclusive = open_directory(&dir, fs::metadata("/proc/self")?.uid())?;
         let marker = dir.join("realm");
         match fs::read_to_string(&marker) {
             Ok(name) if name != realm => {
@@ -646,6 +663,26 @@ mod tests {
             "policy": {"factors": {"ticket": true}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn private_state_requires_a_real_directory_owned_by_the_daemon() {
+        let dir = temp("permissions");
+        let local = dir.join("local");
+        fs::create_dir_all(&local).unwrap();
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(Store::open(&dir, REALM).is_err());
+        assert!(!local.join("realm").exists());
+
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = local.metadata().unwrap().uid();
+        assert!(open_directory(&local, uid ^ 1).is_err());
+        let target = dir.join("target");
+        fs::rename(&local, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &local).unwrap();
+        assert!(Store::open(&dir, REALM).is_err());
+        assert!(!target.join("realm").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
