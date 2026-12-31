@@ -174,7 +174,8 @@ impl KeyStore {
     ///
     /// I/O or a malformed key.
     pub fn load(&self) -> Result<ServerKeys, Error> {
-        let protection = Protection::at(&self.dir)?;
+        // Load fail-closed: verify every key against the marker before any read.
+        let protection = Protection::checked(&self.dir)?;
         let signing = SigningKey::from_jwk(protection.read(&self.path("signing.jwk"))?.as_ref())?;
         let mut keys = ServerKeys::new(signing);
         for name in self.names()? {
@@ -426,7 +427,7 @@ impl KeyStore {
     /// I/O errors or a malformed key.
     pub fn anchor(&self) -> Result<SigningKey, Error> {
         Ok(SigningKey::from_jwk(
-            Protection::at(&self.dir)?
+            Protection::checked(&self.dir)?
                 .read(&self.path("anchor.jwk"))?
                 .as_ref(),
         )?)
