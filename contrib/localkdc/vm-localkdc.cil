@@ -1,0 +1,8 @@
+; What Fedora 45's localkdc needs and its policy (0.3.0) lacks.  For the test
+; VMs only: none of it concerns kuipa.
+(allow krb5kdc_t krb5kdc_lock_t (file (map)))
+(allow krb5kdc_t krb5kdc_principal_t (file (map)))
+(allow krb5kdc_t localkdc_kdc_key_t (file (getattr open read)))
+(allow localkdc_pam_auth_t krb5_conf_t (file (getattr open read map)))
+(allow localkdc_pam_auth_t krb5_conf_t (dir (getattr search read open)))
+(allow localkdc_pam_auth_t krb5_conf_t (lnk_file (getattr read)))

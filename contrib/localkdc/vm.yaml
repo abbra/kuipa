@@ -1,0 +1,27 @@
+# Two standalone localkdc hosts on qemu VMs (Fedora 45), without FreeIPA:
+# master1 has a TPM (swtpm behind UEFI), client1 has none, for both ways
+# kuipa-local-setup protects the server keys.  vm-test.sh runs it.
+#
+# The roles, domain and tests are only what the preset format requires.
+name: kuipa-localkdc
+domain: ipa.test
+provider: nested
+inner: external
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+resources:
+  master: {memory: 3000m, memory-swap: 4000m}
+  client: {memory: 3000m, memory-swap: 4000m}
+run:
+  mode: integration
+  tests: [test_integration/test_installation.py]
+vm:
+  backend: qemu
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  disk: 40G
+  selinux: enforcing
+  vms:
+    - {name: master1, tpm: true}
+    - {name: client1}
