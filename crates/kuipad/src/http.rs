@@ -722,16 +722,24 @@ async fn recover(
         app.server
             .recover_admitted(&request, &*app.directory, &admit)
             .map(|r| r.to_bytes())
-            .map_err(|e| (e.to_string(), limited.get()))
+            .map_err(|e| {
+                let status = if limited.get() {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else if e.is_unavailable() {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                (status, e.to_string())
+            })
     })
     .await;
     match result {
         Ok(Ok(body)) => binary(body, "application/vnd.ipa-ku.rec-rsp"),
-        Ok(Err((reason, true))) => {
-            tracing::warn!("{what}: rate limited ({reason})");
-            StatusCode::TOO_MANY_REQUESTS.into_response()
+        Ok(Err((status, reason))) => {
+            tracing::warn!("{what}: {status}: {reason}");
+            status.into_response()
         }
-        Ok(Err((reason, false))) => refused(&what, &reason),
         Err(e) => refused(&what, &e),
     }
 }
