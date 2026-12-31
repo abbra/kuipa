@@ -144,6 +144,12 @@ Retire the Tang keys and create new ones.
 
 Print the Tang signing keys' thumbprints.
 
+## retire-local --principal _NAME_ --config _FILE_
+
+Local Kerberos realm only: disable the full principal _NAME_ for good and
+delete its escrow.  Run it before deleting a UNIX account whose name and UID
+may be reused.  Stop the local service and its socket first.
+
 # FLAGS
 
 *--config* _FILE_
