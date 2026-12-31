@@ -93,6 +93,19 @@ their UID, checks account lock and validity even for device-only release,
 and includes the primary group. Expire the UNIX account to block device
 access; expiring only the KDC principal stops new tickets, not device use.
 
+A missing account, or a service removed from `services`, is denied but keeps
+its escrow: access returns with the account or the entry. Before you delete a UNIX
+account whose name and UID may be reused, or to remove a service for good,
+retire it. This deletes its escrow and **cannot be undone**:
+
+```sh
+systemctl stop kuipad-local.socket kuipad-local.service
+/usr/libexec/kuipad retire-local --principal "alice@$KUIPA_REALM" --config /etc/kuipa/kuipad-local.json
+systemctl start kuipad-local.socket
+```
+
+An account that returns with another UID is retired automatically.
+
 This mode serves seals, sharing, approvals, recovery, file and keytab
 escrow, the transparency log and Tang. For the Clevis kuipa pin, use
 `"url":"unix:/run/kuipad-local.sock"` with the thumbprint from
