@@ -137,6 +137,8 @@ struct Account {
     /// A user name may never silently pass its seals to a different UID.
     /// Services have no local UID.
     uid: Option<u32>,
+    #[serde(default)]
+    retired: bool,
     keytab: BTreeSet<BindingHash>,
     files: BTreeSet<BindingHash>,
     devices: Vec<DeviceEscrow>,
@@ -491,14 +493,29 @@ impl Store {
         Ok(account)
     }
 
+    fn retire(&self, name: &str) -> Result<(), Error> {
+        let _guard = lock(&self.writes);
+        if let Some(mut account) = self.account(name)?
+            && !account.retired
+        {
+            account.retired = true;
+            account.files.clear();
+            account.devices.clear();
+            account.keytab.clear();
+            write_private(&self.account_path(name)?, &serde_json::to_vec(&account)?)?;
+        }
+        Ok(())
+    }
+
     fn pin(&self, name: &str, uid: Option<u32>) -> Result<bool, Error> {
         let _guard = lock(&self.writes);
         if let Some(account) = self.account(name)? {
-            return Ok(account.uid == uid);
+            return Ok(!account.retired && account.uid == uid);
         }
         let account = Account {
             principal: name.to_owned(),
             uid,
+            retired: false,
             keytab: BTreeSet::new(),
             files: BTreeSet::new(),
             devices: Vec::new(),
@@ -510,6 +527,9 @@ impl Store {
     fn change_account(&self, name: &str, edit: impl FnOnce(&mut Account)) -> Result<(), Error> {
         let _guard = lock(&self.writes);
         let mut account = self.account(name)?.ok_or("no such local account")?;
+        if account.retired {
+            return Err("retired local account".into());
+        }
         edit(&mut account);
         write_private(&self.account_path(name)?, &serde_json::to_vec(&account)?)
     }
@@ -525,6 +545,21 @@ impl Identity {
     fn enabled(&self) -> bool {
         !matches!(self, Self::User(user) if user.locked)
     }
+}
+
+/// Retire a pin before deleting the OS account, even if its UID will be reused.
+///
+/// # Errors
+///
+/// Not a local realm, daemon still running, missing pin or I/O failure.
+pub fn retire_principal(cfg: &Config, name: &str) -> Result<(), Error> {
+    let principal: Principal = name.parse()?;
+    if cfg.local.is_none() || principal.realm() != cfg.realm || principal.to_string() != name {
+        return Err("expected a full local principal".into());
+    }
+    let store = Store::open(&cfg.key_dir, &cfg.realm)?;
+    store.account(name)?.ok_or("no such local pin")?;
+    store.retire(name)
 }
 
 impl LocalDirectory {
@@ -550,6 +585,8 @@ impl LocalDirectory {
         let full = principal.to_string();
         let identity = match principal.components() {
             [name] if !name.contains('@') => {
+                // Absence only denies: a name service outage looks the same,
+                // and retiring destroys escrow for good.
                 let Some(user) = userdb::lookup(name)? else {
                     return Ok(None);
                 };
@@ -558,11 +595,12 @@ impl LocalDirectory {
                 let bound = if user.locked {
                     self.store
                         .account(&full)?
-                        .is_some_and(|a| a.uid == Some(user.uid))
+                        .is_some_and(|a| !a.retired && a.uid == Some(user.uid))
                 } else {
                     self.store.pin(&full, Some(user.uid))?
                 };
                 if !bound {
+                    self.store.retire(&full)?;
                     return Ok(None);
                 }
                 Identity::User(user)
@@ -1119,6 +1157,32 @@ mod tests {
             let both = BTreeSet::from(["carol".to_owned(), "dave".to_owned()]);
             with_peer(1002, || reserve_owners(both).unwrap());
         });
+    }
+
+    #[test]
+    fn retired_principals_cannot_reclaim_escrow() {
+        let dir = temp("retired");
+        let store = Store::open(&dir, REALM).unwrap();
+        let service = "HTTP/test@LOCAL.TEST";
+        let user = "alice@LOCAL.TEST";
+        for (name, uid) in [(service, None), (user, Some(1001))] {
+            assert!(store.pin(name, uid).unwrap());
+            store
+                .change_account(name, |a| {
+                    a.register(Kind::File, &[BindingHash::Sha256([1; 32])], &[]);
+                })
+                .unwrap();
+        }
+        store.retire(service).unwrap();
+        store.retire(user).unwrap();
+        drop(store);
+        let store = Store::open(&dir, REALM).unwrap();
+        assert!(!store.pin(service, None).unwrap());
+        assert!(!store.pin(user, Some(1001)).unwrap());
+        for name in [user, service] {
+            assert!(store.account(name).unwrap().unwrap().files.is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
