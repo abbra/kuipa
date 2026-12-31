@@ -46,8 +46,8 @@ impl Protection {
     pub(crate) fn at(root: &Path) -> Result<Self, Error> {
         let marker = root.join(".tpm2");
         match marker.symlink_metadata() {
-            Ok(m) if m.is_file() => Ok(Self::Tpm2),
-            Ok(_) => Err(format!("{} is not a regular file", marker.display()).into()),
+            Ok(m) if m.is_file() && m.len() == 0 => Ok(Self::Tpm2),
+            Ok(_) => Err(format!("{} is not an empty regular file", marker.display()).into()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::Plain),
             Err(e) => Err(e.into()),
         }
