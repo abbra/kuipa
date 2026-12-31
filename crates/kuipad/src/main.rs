@@ -603,16 +603,18 @@ fn reexec_unprivileged(cfg: &Config, args: &Args) -> Result<(), Error> {
 fn run(args: &Args) -> Result<(), Error> {
     let deployment = Config::load(&args.config)?;
     let cfg = deployment.config();
-    if cfg.local.is_some()
-        && matches!(
-            args.command.as_str(),
-            "enrollment-string" | "add-voucher-key" | "keys-broker"
-        )
-    {
-        return Err("this operation requires FreeIPA".into());
-    }
     reexec_unprivileged(cfg, args)?;
     let store = KeyStore::new(&cfg.key_dir);
+    if cfg.local.is_some() {
+        match args.command.as_str() {
+            "serve" | "generate-keys" | "anchor" | "rotate-anchor" | "tang-keygen"
+            | "tang-rotate" | "tang-thp" | "add-witness-key" | "prune-keys" | "retire-local" => {}
+            "rotate-keys"
+                if !args.flag("trust")
+                    && (args.flag("join") || args.flag("escrow") || args.flag("signing")) => {}
+            _ => return Err("this operation requires FreeIPA".into()),
+        }
+    }
     match args.command.as_str() {
         "serve" => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -732,6 +734,41 @@ fn report(changes: &Changes) {
     if changes != &Changes::default() {
         println!("restart kuipad to use the changed keys");
     }
+}
+
+#[test]
+fn local_admin_rejects_ipa_operations_before_opening_keys() {
+    let path = std::env::temp_dir().join(format!("kuipad-admin-{}.json", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"{
+        "realm":"LOCAL.TEST","domain":"local.test","server":"one.local.test",
+        "principal":"ipa-ku/one.local.test@LOCAL.TEST","service":"ipa-ku@one.local.test",
+        "keytab":"/unused","key_dir":"/unused","listen":"unix:/run/kuipad-local.sock","local":{}
+    }"#,
+    )
+    .unwrap();
+    for command in [
+        "enrollment-string",
+        "add-voucher-key",
+        "keys-broker",
+        "trust-invitation",
+        "establish-trust",
+        "confirm-trust",
+        "rotate-keys",
+    ] {
+        let args = Args {
+            command: command.into(),
+            config: path.display().to_string(),
+            flags: vec![],
+            options: vec![],
+        };
+        assert_eq!(
+            run(&args).unwrap_err().to_string(),
+            "this operation requires FreeIPA"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 fn main() -> ExitCode {
