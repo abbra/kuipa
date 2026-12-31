@@ -165,6 +165,48 @@ impl KeyStore {
             && self.path("signing.jwk").try_exists()?)
     }
 
+    /// Check the independently provisioned local policy before any key operation.
+    ///
+    /// # Errors
+    ///
+    /// Missing, unsafe or inconsistent protection state, or unapproved plaintext.
+    pub fn check_local_protection(&self, allow_plaintext: bool) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt as _;
+        let state = self.path(".protection");
+        let uid = fs::metadata("/proc/self")?.uid();
+        for (path, directory) in [(&self.dir, true), (&state, false)] {
+            let m = path.symlink_metadata().map_err(|e| {
+                format!(
+                    "{}: {e}; local mode needs a 0700 key directory with a 0600 .protection \
+                     file saying tpm2 or plaintext (see \"Standalone host with localkdc\" in \
+                     deploy.md)",
+                    path.display()
+                )
+            })?;
+            if m.uid() != uid
+                || m.mode() & 0o077 != 0
+                || (if directory { !m.is_dir() } else { !m.is_file() })
+            {
+                return Err(format!("unsafe local key state: {}", path.display()).into());
+            }
+        }
+        let policy = Protection::checked(&self.dir)?;
+        match (fs::read(&state)?.as_slice(), policy) {
+            (b"tpm2\n", Protection::Tpm2) => Ok(()),
+            (b"plaintext\n", Protection::Plain) if allow_plaintext => {
+                tracing::warn!(
+                    "local keys are NOT TPM-sealed: disk access exposes seals and escrow"
+                );
+                Ok(())
+            }
+            _ => Err(format!(
+                "{} does not match the keys, or plaintext lacks allow_plaintext_keys",
+                state.display()
+            )
+            .into()),
+        }
+    }
+
     /// Load the server's keys.
     ///
     /// Private key files are read into wiping buffers, so the seed does
@@ -513,6 +555,28 @@ impl KeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_protection_survives_marker_loss_and_plaintext_restore() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = std::env::temp_dir().join(format!("kuipa-policy-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let store = KeyStore::new(&dir);
+        let state = dir.join(".protection");
+        let missing = store.check_local_protection(true).unwrap_err().to_string();
+        assert!(missing.contains(state.to_str().unwrap()), "{missing}");
+        write_private(&state, b"tpm2\n").unwrap();
+        fs::write(dir.join(".tpm2"), []).unwrap();
+        store.check_local_protection(false).unwrap();
+        fs::remove_file(dir.join(".tpm2")).unwrap();
+        let key = SigningKey::generate_preferred().unwrap();
+        write_private(&dir.join("signing.jwk"), key.to_jwk().unwrap().as_ref()).unwrap();
+        assert!(store.check_local_protection(true).is_err());
+        write_private(&state, b"plaintext\n").unwrap();
+        assert!(store.check_local_protection(false).is_err());
+        store.check_local_protection(true).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sealed_key_lifecycle() {
