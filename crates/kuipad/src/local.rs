@@ -26,6 +26,29 @@ use crate::config::{Config, LocalConfig};
 use crate::keystore::write_private;
 use crate::{Error, lock, userdb};
 
+struct Request {
+    uid: u32,
+}
+
+tokio::task_local! { static REQUEST: Request; }
+
+pub(crate) fn with_peer<T>(uid: u32, work: impl FnOnce() -> T) -> T {
+    REQUEST.sync_scope(Request { uid }, work)
+}
+
+fn peer_allowed(config: &LocalConfig, name: &str, user: Option<u32>) -> Result<bool, Error> {
+    Ok(REQUEST.try_with(|request| {
+        request.uid == 0
+            || match user {
+                Some(uid) => request.uid == uid,
+                None => config
+                    .service_uids
+                    .get(name)
+                    .is_some_and(|uids| uids.contains(&request.uid)),
+            }
+    })?)
+}
+
 /// The local directory and the acceptor for its one server.
 pub struct LocalDirectory {
     cred: GssServerCred,
@@ -496,6 +519,15 @@ impl LocalDirectory {
         }
         Ok(())
     }
+
+    fn opener_locked(&self, principal: &Principal) -> Result<bool, Error> {
+        let uid = match self.identity(principal)? {
+            Some(Identity::User(user)) if !user.locked => Some(user.uid),
+            Some(Identity::Service) => None,
+            _ => return Ok(true),
+        };
+        Ok(!peer_allowed(&self.config, &principal.to_string(), uid)?)
+    }
 }
 
 impl Directory for LocalDirectory {
@@ -511,7 +543,10 @@ impl Directory for LocalDirectory {
             &kerberos_prf_input(cb),
             KERBEROS_BINDING_LEN,
         )?;
-        self.require_active(&principal.parse()?)?;
+        let caller = principal.parse()?;
+        if self.opener_locked(&caller)? {
+            return Err("local principal is disabled or not allowed for this peer".into());
+        }
         Ok(Accepted {
             principal,
             binding: KerberosBinding::new(&derived)?,
@@ -743,7 +778,7 @@ impl Directory for LocalDirectory {
             Kind::Keytab => account.keytab.contains(binding),
             Kind::File => account.files.contains(binding),
         };
-        Ok(registered && !self.principal_locked(principal)?)
+        Ok(registered && !self.opener_locked(principal)?)
     }
 
     fn escrow_servers(&self) -> Result<Vec<(String, ExchangeKey)>, Error> {
@@ -938,6 +973,30 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peer_must_match_the_pin_or_service_policy() {
+        let mut config = LocalConfig::default();
+        let service = "host/server@LOCAL.TEST";
+        config.service_uids.insert(service.into(), vec![123]);
+        assert!(peer_allowed(&config, service, None).is_err());
+        for uid in [0, 123, 1001, 1002] {
+            with_peer(uid, || {
+                assert_eq!(
+                    peer_allowed(&config, "alice@LOCAL.TEST", Some(1001)).unwrap(),
+                    uid == 0 || uid == 1001
+                );
+                assert_eq!(
+                    peer_allowed(&config, service, None).unwrap(),
+                    uid == 0 || uid == 123
+                );
+                assert_eq!(
+                    peer_allowed(&config, "other/server@LOCAL.TEST", None).unwrap(),
+                    uid == 0
+                );
+            });
+        }
     }
 
     #[test]
