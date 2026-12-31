@@ -57,9 +57,6 @@ pub struct App {
     pub keys: Option<Arc<crate::keys::KeysBackend>>,
     /// This server's transparency log, if it keeps one (`DESIGN-tlog.md`).
     pub ledger: Option<Arc<crate::ledger::FileLedger>>,
-    // A standalone operation may read, authorize, then replace a complete
-    // seal. Keep that sequence together, even if the HTTP caller disconnects.
-    local_transaction: Option<std::sync::Mutex<()>>,
     local: bool,
 }
 
@@ -76,7 +73,6 @@ impl App {
             tang: None,
             keys: None,
             ledger: None,
-            local_transaction: None,
             local: false,
         }
     }
@@ -184,7 +180,6 @@ impl
 
 /// Direct clients cannot assert their source via proxy headers.
 pub fn local_router(mut app: App) -> Router {
-    app.local_transaction = Some(std::sync::Mutex::new(()));
     app.local = true;
     let app = Arc::new(app);
     routes(app.clone(), true).layer(axum::middleware::from_fn_with_state(
@@ -660,7 +655,6 @@ async fn exchange(
     let result = blocking({
         let app = app.clone();
         move || {
-            let _guard = app.local_transaction.as_ref().map(crate::lock);
             app.server
                 .handle(&request, &*app.directory)
                 .map(|r| r.to_bytes())
@@ -712,7 +706,6 @@ async fn recover(
         return status.into_response();
     }
     let result = blocking(move || {
-        let _guard = app.local_transaction.as_ref().map(crate::lock);
         let limited = std::cell::Cell::new(false);
         let admit = |opener: &kuipa_enroll::keytab::Principal| {
             let ok = app.limiter.check(&opener.to_string(), None).is_ok();
