@@ -229,11 +229,6 @@ fn own_ranges(
 async fn serve(deployment: &Validated) -> Result<(), Error> {
     let cfg = deployment.config();
     let store = KeyStore::new(&cfg.key_dir);
-    if cfg.local.is_some() && !store.tpm_sealed()? {
-        tracing::warn!(
-            "local keys are NOT TPM-sealed: a disk image can expose ticket-only seals and escrow"
-        );
-    }
     let keys = store.load()?;
     let anchor = if cfg.anchor {
         Some(store.anchor()?)
@@ -605,7 +600,7 @@ fn run(args: &Args) -> Result<(), Error> {
     let cfg = deployment.config();
     reexec_unprivileged(cfg, args)?;
     let store = KeyStore::new(&cfg.key_dir);
-    if cfg.local.is_some() {
+    if let Some(local) = &cfg.local {
         match args.command.as_str() {
             "serve" | "generate-keys" | "anchor" | "rotate-anchor" | "tang-keygen"
             | "tang-rotate" | "tang-thp" | "add-witness-key" | "prune-keys" | "retire-local" => {}
@@ -614,6 +609,7 @@ fn run(args: &Args) -> Result<(), Error> {
                     && (args.flag("join") || args.flag("escrow") || args.flag("signing")) => {}
             _ => return Err("this operation requires FreeIPA".into()),
         }
+        store.check_local_protection(local.allow_plaintext_keys)?;
     }
     match args.command.as_str() {
         "serve" => tokio::runtime::Builder::new_multi_thread()
