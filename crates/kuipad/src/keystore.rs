@@ -221,14 +221,18 @@ impl KeyStore {
     }
 
     fn add_public_key(&self, role: &str, jwk: &[u8]) -> Result<Thumbprint, Error> {
-        let value: serde_json::Value = serde_json::from_slice(jwk)?;
-        if value.get("priv").is_some() {
-            return Err(format!("give the {role} key's public JWK, not the private key").into());
-        }
-        let key = VerifyingKey::from_jwk_json(jwk)?;
+        let key = Self::public_key(jwk)?;
         let thp = *key.thumbprint();
         fs::write(self.path(&format!("{role}-{thp}.jwk")), key.to_jwk_json())?;
         Ok(thp)
+    }
+
+    fn public_key(jwk: &[u8]) -> Result<VerifyingKey, Error> {
+        let value: serde_json::Value = serde_json::from_slice(jwk)?;
+        if value.get("priv").is_some() || value.get("d").is_some() {
+            return Err("expected a public JWK, not a private key".into());
+        }
+        Ok(VerifyingKey::from_jwk_json(jwk)?)
     }
 
     /// The witnesses whose cosignatures the log accepts.
@@ -240,7 +244,7 @@ impl KeyStore {
         let mut keys = Vec::new();
         for name in self.names()? {
             if name.starts_with("witness-") {
-                keys.push(VerifyingKey::from_jwk_json(&fs::read(self.path(&name))?)?);
+                keys.push(Self::public_key(&fs::read(self.path(&name))?)?);
             }
         }
         Ok(keys)
