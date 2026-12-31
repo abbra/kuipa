@@ -39,7 +39,12 @@ async fn replies<T: DeserializeOwned>(
         // Error replies may carry an empty parameters object.
         let envelope: Reply<'_> = serde_json::from_slice(&buf)?;
         if let Some(error) = envelope.error {
-            if error == "io.systemd.UserDatabase.NoRecordFound" && !envelope.continues {
+            // Also how systemd answers for a user without supplementary groups.
+            // After some rows it is a broken stream, not evidence of departure.
+            if records.is_empty()
+                && !envelope.continues
+                && error == "io.systemd.UserDatabase.NoRecordFound"
+            {
                 return Ok(records);
             }
             return Err(format!("userdb: {error}").into());
@@ -225,17 +230,26 @@ mod tests {
             b"{\"parameters\":{\"userName\":\"a\",\"groupName\":\"g\"},\"continues\":true}\0";
         let failed = b"{\"error\":\"io.systemd.UserDatabase.ServiceNotAvailable\"}\0";
         let absent = b"{\"error\":\"io.systemd.UserDatabase.NoRecordFound\",\"parameters\":{}}\0";
+        let last = b"{\"parameters\":{\"userName\":\"a\",\"groupName\":\"h\"}}\0";
         assert!(
             replies::<Membership>(&absent[..], true)
                 .await
                 .unwrap()
                 .is_empty()
         );
+        assert!(replies::<Membership>(&failed[..], true).await.is_err());
         assert!(replies::<Membership>(&partial[..], true).await.is_err());
-        assert!(
-            replies::<Membership>(&[&partial[..], failed].concat()[..], true)
-                .await
-                .is_err()
-        );
+        for tail in [&failed[..], absent] {
+            assert!(
+                replies::<Membership>(&[&partial[..], tail].concat()[..], true)
+                    .await
+                    .is_err()
+            );
+        }
+        let groups = replies::<Membership>(&[&partial[..], last].concat()[..], true)
+            .await
+            .unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].group_name, "h");
     }
 }
