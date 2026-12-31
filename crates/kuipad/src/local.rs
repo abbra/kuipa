@@ -6,7 +6,8 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use kuipa_enroll::escrow::{BindingHash, Kind, RegisterParams, SealId};
 use kuipa_enroll::join::{
@@ -17,7 +18,7 @@ use kuipa_enroll::seal::{
     Approval, Deposit, DeviceEscrow, EscrowKind, Limits, Members, RecoverySettings, ReleaseRequest,
     Seal, State,
 };
-use kuipa_enroll::server::{Accepted, Directory, Mark, Use};
+use kuipa_enroll::server::{Accepted, Directory, Mark, Unavailable, Use};
 use kuipa_gssapi::GssServerCred;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tang_pqc::ExchangeKey;
@@ -26,14 +27,61 @@ use crate::config::{Config, LocalConfig};
 use crate::keystore::write_private;
 use crate::{Error, lock, userdb};
 
+// Seal updates replace the whole record. Reserve only the owners touched by
+// this operation: all together when it starts, so that users who share with
+// each other do not each hold what the other waits for. Owners it finds it
+// needs later can still collide: the wait is bounded, and the client may retry.
+static BUSY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static RELEASED: Condvar = Condvar::new();
+const BUSY_WAIT: Duration = Duration::from_secs(2);
+
 struct Request {
     uid: u32,
+    owners: std::cell::RefCell<BTreeSet<String>>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        let mut busy = lock(&BUSY);
+        for owner in self.owners.get_mut().iter() {
+            busy.remove(owner);
+        }
+        RELEASED.notify_all();
+    }
 }
 
 tokio::task_local! { static REQUEST: Request; }
 
 pub(crate) fn with_peer<T>(uid: u32, work: impl FnOnce() -> T) -> T {
-    REQUEST.sync_scope(Request { uid }, work)
+    REQUEST.sync_scope(
+        Request {
+            uid,
+            owners: std::cell::RefCell::default(),
+        },
+        work,
+    )
+}
+
+/// Take all of `wanted` or none. Never call this with a store lock held: it
+/// can wait.
+fn reserve_owners(mut wanted: BTreeSet<String>) -> Result<(), Error> {
+    REQUEST.try_with(|request| {
+        let mut owners = request.owners.borrow_mut();
+        wanted.retain(|owner| !owners.contains(owner));
+        let (mut busy, wait) = RELEASED
+            .wait_timeout_while(lock(&BUSY), BUSY_WAIT, |busy| !busy.is_disjoint(&wanted))
+            .unwrap_or_else(PoisonError::into_inner);
+        if wait.timed_out() {
+            return Err(Unavailable("local seal owner busy").into());
+        }
+        busy.extend(wanted.iter().cloned());
+        owners.append(&mut wanted);
+        Ok(())
+    })?
+}
+
+fn reserve_owner(owner: &str) -> Result<(), Error> {
+    reserve_owners(BTreeSet::from([owner.to_owned()]))
 }
 
 fn peer_allowed(config: &LocalConfig, name: &str, user: Option<u32>) -> Result<bool, Error> {
@@ -324,22 +372,36 @@ impl Store {
         Ok(())
     }
 
+    /// The seals of `subjects`, and who owns them.
+    fn indexed(
+        &self,
+        subjects: impl IntoIterator<Item = Subject>,
+    ) -> (HashSet<SealId>, BTreeSet<String>) {
+        let mut ids = HashSet::new();
+        let mut owners = BTreeSet::new();
+        let index = lock(&self.seals);
+        for subject in subjects {
+            for id in index.by_subject.get(&subject).into_iter().flatten() {
+                if ids.insert(*id) {
+                    owners.insert(index.names[id].0.clone());
+                }
+            }
+        }
+        (ids, owners)
+    }
+
     fn matching(
         &self,
         subjects: impl IntoIterator<Item = Subject>,
         matches: impl Fn(&Seal) -> bool,
-    ) -> Vec<Seal> {
-        let mut ids = HashSet::new();
-        {
-            let index = lock(&self.seals);
-            for subject in subjects {
-                ids.extend(index.by_subject.get(&subject).into_iter().flatten());
-            }
-        }
-        ids.iter()
+    ) -> Result<Vec<Seal>, Error> {
+        let (ids, owners) = self.indexed(subjects);
+        reserve_owners(owners)?;
+        Ok(ids
+            .iter()
             .filter_map(|id| self.listed_seal(id))
             .filter(matches)
-            .collect()
+            .collect())
     }
 
     fn save(&self, record: &Record) -> Result<(), Error> {
@@ -520,6 +582,22 @@ impl LocalDirectory {
         Ok(())
     }
 
+    /// Reserve `caller` and everyone whose seals they have a part in.
+    fn reserve_related(&self, caller: &Principal) -> Result<(), Error> {
+        // Opening a seal reserved its owner already, and touches no other.
+        if REQUEST.try_with(|request| !request.owners.borrow().is_empty())? {
+            return Ok(());
+        }
+        // Without groups this only reserves less now, and more later.
+        let groups = self.principal_groups(caller).unwrap_or_default();
+        let subjects = Members::matching_entries(caller, &groups)
+            .into_iter()
+            .flat_map(|entry| [Subject::Shared(entry.clone()), Subject::Approver(entry)]);
+        let (_, mut owners) = self.store.indexed(subjects);
+        owners.insert(caller.to_string());
+        reserve_owners(owners)
+    }
+
     fn opener_locked(&self, principal: &Principal) -> Result<bool, Error> {
         let uid = match self.identity(principal)? {
             Some(Identity::User(user)) if !user.locked => Some(user.uid),
@@ -547,6 +625,7 @@ impl Directory for LocalDirectory {
         if self.opener_locked(&caller)? {
             return Err("local principal is disabled or not allowed for this peer".into());
         }
+        self.reserve_related(&caller)?;
         Ok(Accepted {
             principal,
             binding: KerberosBinding::new(&derived)?,
@@ -587,6 +666,14 @@ impl Directory for LocalDirectory {
     }
 
     fn seal_get(&self, id: &SealId) -> Result<Option<Seal>, Error> {
+        let owner = lock(&self.store.seals)
+            .names
+            .get(id)
+            .map(|(owner, _)| owner.clone());
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        reserve_owner(&owner)?;
         Ok(self.store.record(id)?.map(|r| r.seal))
     }
 
@@ -600,9 +687,9 @@ impl Directory for LocalDirectory {
 
     fn seals_of(&self, owner: &Principal) -> Result<Vec<Seal>, Error> {
         let owner = owner.to_string();
-        Ok(self
-            .store
-            .matching([Subject::Owner(owner.clone())], |s| s.owner == owner))
+        reserve_owner(&owner)?;
+        self.store
+            .matching([Subject::Owner(owner.clone())], |s| s.owner == owner)
     }
 
     fn seals_shared_with(
@@ -613,11 +700,11 @@ impl Directory for LocalDirectory {
         let subjects = Members::matching_entries(principal, groups)
             .into_iter()
             .map(Subject::Shared);
-        Ok(self.store.matching(subjects, |s| {
+        self.store.matching(subjects, |s| {
             s.managers.admits(principal, groups)
                 || s.members.admits(principal, groups)
                 || s.depositors.admits(principal, groups)
-        }))
+        })
     }
 
     fn seals_approved_by(
@@ -628,12 +715,12 @@ impl Directory for LocalDirectory {
         let subjects = Members::matching_entries(principal, groups)
             .into_iter()
             .map(Subject::Approver);
-        Ok(self.store.matching(subjects, |s| {
+        self.store.matching(subjects, |s| {
             s.policy
                 .approvals
                 .as_ref()
                 .is_some_and(|a| a.from.admits(principal, groups))
-        }))
+        })
     }
 
     fn release_add(&self, request: &ReleaseRequest) -> Result<(), Error> {
@@ -771,6 +858,7 @@ impl Directory for LocalDirectory {
         kind: Kind,
         binding: &BindingHash,
     ) -> Result<bool, Error> {
+        reserve_owner(&principal.to_string())?;
         let Some(account) = self.store.account(&principal.to_string())? else {
             return Ok(false);
         };
@@ -842,7 +930,7 @@ mod tests {
     }
 
     fn listed(store: &Store, subjects: impl IntoIterator<Item = Subject>) -> Vec<Seal> {
-        store.matching(subjects, |_| true)
+        with_peer(0, || store.matching(subjects, |_| true)).unwrap()
     }
 
     #[test]
@@ -997,6 +1085,40 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn unrelated_owners_can_progress_during_an_operation() {
+        with_peer(1001, || {
+            reserve_owner("alice").unwrap();
+            reserve_owner("alice").unwrap();
+            with_peer(1002, || {
+                reserve_owner("bob").unwrap();
+                // Held throughout: give up, and let the client retry.
+                let busy = reserve_owner("alice").unwrap_err();
+                assert!(kuipa_enroll::server::Refusal::from(busy).is_unavailable());
+            });
+        });
+        with_peer(1002, || reserve_owner("alice").unwrap());
+    }
+
+    #[test]
+    fn a_busy_owner_is_waited_for_without_holding_others() {
+        let (held, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                with_peer(1001, || {
+                    reserve_owner("carol").unwrap();
+                    held.send(()).unwrap();
+                    std::thread::sleep(BUSY_WAIT / 20);
+                    // The waiter below wants dave too, but must not hold him.
+                    reserve_owner("dave").unwrap();
+                });
+            });
+            wait.recv().unwrap();
+            let both = BTreeSet::from(["carol".to_owned(), "dave".to_owned()]);
+            with_peer(1002, || reserve_owners(both).unwrap());
+        });
     }
 
     #[test]
