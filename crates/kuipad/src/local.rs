@@ -157,11 +157,22 @@ impl Store {
     }
 
     fn record(&self, id: &SealId) -> Result<Option<Record>, Error> {
-        let record: Option<Record> = read(&self.seal_path(id))?;
-        if record.as_ref().is_some_and(|r| r.seal.id != *id) {
+        let path = self.seal_path(id);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_file() => return Err("not a regular seal record".into()),
+            Ok(_) => {}
+        }
+        let record: Record = read(&path)?.ok_or("missing seal record")?;
+        if record.seal.id != *id
+            || record.requests.iter().any(|r| r.seal != *id)
+            || record.deposits.iter().any(|d| d.seal != *id)
+        {
             return Err("wrong seal in local directory".into());
         }
-        Ok(record)
+        self.check_seal(&record.seal)?;
+        Ok(Some(record))
     }
 
     fn check_seal(&self, seal: &Seal) -> Result<(), Error> {
