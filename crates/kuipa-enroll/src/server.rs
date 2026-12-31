@@ -933,6 +933,18 @@ pub trait Ledger: Send + Sync + fmt::Debug {
 #[derive(Debug)]
 pub struct Refusal(DirectoryError);
 
+/// A directory error that is not an answer: the client may retry.
+#[derive(Debug)]
+pub struct Unavailable(pub &'static str);
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 /// Why a voucher join failed and whether the host certainly does not exist.
 #[derive(Debug)]
 pub struct VoucherJoinError {
@@ -947,13 +959,16 @@ impl Refusal {
         Self(reason.into())
     }
 
-    /// Whether the refusal is a server that could not be reached rather than
-    /// an answer: the client may retry.  The HTTP layer answers `503`.
+    /// Whether the refusal is a server that could not be reached, or was
+    /// busy, rather than an answer: the client may retry.  The HTTP layer
+    /// answers `503`.
     #[must_use]
     pub fn is_unavailable(&self) -> bool {
-        self.0
-            .downcast_ref::<SpendError>()
-            .is_some_and(|e| matches!(e, SpendError::Unavailable(_)))
+        self.0.is::<Unavailable>()
+            || self
+                .0
+                .downcast_ref::<SpendError>()
+                .is_some_and(|e| matches!(e, SpendError::Unavailable(_)))
     }
 }
 
