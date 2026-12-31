@@ -62,6 +62,11 @@ cat > "$public/realm.json" <<EOF
 {"realm":"LOCAL.TEST","fqdn":"$server","servers":["$server"],"endpoint":"unix:$d/ku.sock"}
 EOF
 cp "$public/realm.json" "$state/state.json"
+# .protection must exist before generation: the daemon's local gate rejects
+# generation without an independently provisioned protection state.
+mkdir -p "$d/keys"
+printf 'plaintext\n' > "$d/keys/.protection"
+sed -i 's/"local":{}/"local":{"allow_plaintext_keys":true}/' "$d/config"
 "$bin/kuipad" generate-keys --config "$d/config" > "$public/ku-anchors"
 thp=$("$bin/kuipad" tang-keygen --config "$d/config")
 start() {
