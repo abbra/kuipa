@@ -1,7 +1,7 @@
 //! Single-server directory for a local KDC. The KDC authenticates callers;
 //! local accounts and explicitly listed services determine who is enabled.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -14,8 +14,8 @@ use kuipa_enroll::join::{
 };
 use kuipa_enroll::keytab::Principal;
 use kuipa_enroll::seal::{
-    Approval, Deposit, DeviceEscrow, EscrowKind, Limits, RecoverySettings, ReleaseRequest, Seal,
-    State,
+    Approval, Deposit, DeviceEscrow, EscrowKind, Limits, Members, RecoverySettings, ReleaseRequest,
+    Seal, State,
 };
 use kuipa_enroll::server::{Accepted, Directory, Mark, Use};
 use kuipa_gssapi::GssServerCred;
@@ -88,6 +88,75 @@ impl Account {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum Subject {
+    Owner(String),
+    Shared(String),
+    Approver(String),
+}
+
+impl Subject {
+    fn of(seal: &Seal) -> impl Iterator<Item = Self> {
+        let shared = [&seal.managers, &seal.members, &seal.depositors]
+            .into_iter()
+            .flat_map(Members::entries)
+            .map(Self::Shared);
+        let approvers = seal
+            .policy
+            .approvals
+            .iter()
+            .flat_map(|a| a.from.entries())
+            .map(Self::Approver);
+        std::iter::once(Self::Owner(seal.owner.clone()))
+            .chain(shared)
+            .chain(approvers)
+    }
+}
+
+// Index only lookup keys. The files remain authoritative for policy and counters.
+#[derive(Default)]
+struct SealIndex {
+    names: HashMap<SealId, (String, String)>,
+    by_subject: HashMap<Subject, HashSet<SealId>>,
+}
+
+impl SealIndex {
+    fn contains(&self, seal: &Seal) -> bool {
+        self.names.contains_key(&seal.id)
+            || self
+                .by_subject
+                .get(&Subject::Owner(seal.owner.clone()))
+                .is_some_and(|ids| ids.iter().any(|id| self.names[id].1 == seal.name))
+    }
+
+    fn insert(&mut self, seal: &Seal) {
+        self.names
+            .insert(seal.id, (seal.owner.clone(), seal.name.clone()));
+        for subject in Subject::of(seal) {
+            self.by_subject.entry(subject).or_default().insert(seal.id);
+        }
+    }
+
+    fn replace(&mut self, old: &Seal, new: &Seal) {
+        if old.managers == new.managers
+            && old.members == new.members
+            && old.depositors == new.depositors
+            && old.policy.approvals == new.policy.approvals
+        {
+            return;
+        }
+        for subject in Subject::of(old) {
+            if let Some(ids) = self.by_subject.get_mut(&subject) {
+                ids.remove(&old.id);
+                if ids.is_empty() {
+                    self.by_subject.remove(&subject);
+                }
+            }
+        }
+        self.insert(new);
+    }
+}
+
 fn open_directory(dir: &Path, uid: u32) -> Result<File, Error> {
     let meta = dir.symlink_metadata()?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
@@ -112,6 +181,7 @@ struct Store {
     // Keep a second daemon out, including while a file is being replaced.
     _exclusive: File,
     writes: Mutex<()>,
+    seals: Mutex<SealIndex>,
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
@@ -144,12 +214,15 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         }
-        Ok(Self {
+        let store = Self {
             dir,
             realm: realm.to_owned(),
             _exclusive: exclusive,
             writes: Mutex::new(()),
-        })
+            seals: Mutex::default(),
+        };
+        store.index_seals()?;
+        Ok(store)
     }
 
     fn seal_path(&self, id: &SealId) -> PathBuf {
@@ -198,8 +271,16 @@ impl Store {
         Ok(())
     }
 
-    fn matching(&self, matches: impl Fn(&Seal) -> bool) -> Result<Vec<Seal>, Error> {
-        let mut seals = Vec::new();
+    fn listed_seal(&self, id: &SealId) -> Option<Seal> {
+        if let Ok(Some(record)) = self.record(id) {
+            return Some(record.seal);
+        }
+        tracing::warn!("skipping unreadable or invalid local seal {id}");
+        None
+    }
+
+    fn index_seals(&self) -> Result<(), Error> {
+        let mut index = lock(&self.seals);
         for entry in fs::read_dir(&self.dir)? {
             let name = entry?.file_name();
             let Some(id) = name
@@ -209,12 +290,33 @@ impl Store {
             else {
                 continue;
             };
-            let record = self.record(&id.parse()?)?.ok_or("missing seal record")?;
-            if matches(&record.seal) {
-                seals.push(record.seal);
+            let Ok(id) = id.parse() else {
+                tracing::warn!("skipping invalid local seal filename {name:?}");
+                continue;
+            };
+            if let Some(seal) = self.listed_seal(&id) {
+                index.insert(&seal);
             }
         }
-        Ok(seals)
+        Ok(())
+    }
+
+    fn matching(
+        &self,
+        subjects: impl IntoIterator<Item = Subject>,
+        matches: impl Fn(&Seal) -> bool,
+    ) -> Vec<Seal> {
+        let mut ids = HashSet::new();
+        {
+            let index = lock(&self.seals);
+            for subject in subjects {
+                ids.extend(index.by_subject.get(&subject).into_iter().flatten());
+            }
+        }
+        ids.iter()
+            .filter_map(|id| self.listed_seal(id))
+            .filter(matches)
+            .collect()
     }
 
     fn save(&self, record: &Record) -> Result<(), Error> {
@@ -227,19 +329,19 @@ impl Store {
     fn add(&self, seal: &Seal) -> Result<(), Error> {
         self.check_seal(seal)?;
         let _guard = lock(&self.writes);
-        if !self
-            .matching(|s| s.id == seal.id || (s.owner == seal.owner && s.name == seal.name))?
-            .is_empty()
-        {
+        if lock(&self.seals).contains(seal) || self.record(&seal.id)?.is_some() {
             return Err("seal id or name already in use".into());
         }
         let mut seal = seal.clone();
         seal.unlocks = 0;
-        self.save(&Record {
+        let record = Record {
             seal,
             requests: Vec::new(),
             deposits: Vec::new(),
-        })
+        };
+        self.save(&record)?;
+        lock(&self.seals).insert(&record.seal);
+        Ok(())
     }
 
     fn change(
@@ -255,20 +357,20 @@ impl Store {
 
     fn replace(&self, seal: &Seal) -> Result<(), Error> {
         self.check_seal(seal)?;
-        self.change(&seal.id, |record| {
-            let old = &mut record.seal;
-            if old.owner != seal.owner || old.name != seal.name {
-                return Err("seal owner and name cannot change".into());
-            }
-            if old.state == State::Revoked && seal.state != State::Revoked {
-                return Err("cannot re-enable a revoked seal".into());
-            }
-            // A release may have committed since the server read this seal.
-            let unlocks = old.unlocks;
-            old.clone_from(seal);
-            old.unlocks = unlocks;
-            Ok(())
-        })
+        let _guard = lock(&self.writes);
+        let mut record = self.record(&seal.id)?.ok_or("no such seal")?;
+        if record.seal.owner != seal.owner || record.seal.name != seal.name {
+            return Err("seal owner and name cannot change".into());
+        }
+        if record.seal.state == State::Revoked && seal.state != State::Revoked {
+            return Err("cannot re-enable a revoked seal".into());
+        }
+        // A release may have committed since the server read this seal.
+        let old = std::mem::replace(&mut record.seal, seal.clone());
+        record.seal.unlocks = old.unlocks;
+        self.save(&record)?;
+        lock(&self.seals).replace(&old, seal);
+        Ok(())
     }
 
     fn count(&self, id: &SealId, request: Option<&str>, limit: Option<u64>) -> Result<Use, Error> {
@@ -463,7 +565,9 @@ impl Directory for LocalDirectory {
 
     fn seals_of(&self, owner: &Principal) -> Result<Vec<Seal>, Error> {
         let owner = owner.to_string();
-        self.store.matching(|s| s.owner == owner)
+        Ok(self
+            .store
+            .matching([Subject::Owner(owner.clone())], |s| s.owner == owner))
     }
 
     fn seals_shared_with(
@@ -471,11 +575,14 @@ impl Directory for LocalDirectory {
         principal: &Principal,
         groups: &[String],
     ) -> Result<Vec<Seal>, Error> {
-        self.store.matching(|s| {
+        let subjects = Members::matching_entries(principal, groups)
+            .into_iter()
+            .map(Subject::Shared);
+        Ok(self.store.matching(subjects, |s| {
             s.managers.admits(principal, groups)
                 || s.members.admits(principal, groups)
                 || s.depositors.admits(principal, groups)
-        })
+        }))
     }
 
     fn seals_approved_by(
@@ -483,12 +590,15 @@ impl Directory for LocalDirectory {
         principal: &Principal,
         groups: &[String],
     ) -> Result<Vec<Seal>, Error> {
-        self.store.matching(|s| {
+        let subjects = Members::matching_entries(principal, groups)
+            .into_iter()
+            .map(Subject::Approver);
+        Ok(self.store.matching(subjects, |s| {
             s.policy
                 .approvals
                 .as_ref()
                 .is_some_and(|a| a.from.admits(principal, groups))
-        })
+        }))
     }
 
     fn release_add(&self, request: &ReleaseRequest) -> Result<(), Error> {
@@ -693,6 +803,81 @@ mod tests {
         std::os::unix::fs::symlink(&target, &local).unwrap();
         assert!(Store::open(&dir, REALM).is_err());
         assert!(!target.join("realm").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn listed(store: &Store, subjects: impl IntoIterator<Item = Subject>) -> Vec<Seal> {
+        store.matching(subjects, |_| true)
+    }
+
+    #[test]
+    fn damaged_seals_do_not_hide_other_seals_or_allow_id_reuse() {
+        let dir = temp("damaged");
+        let store = Store::open(&dir, REALM).unwrap();
+        let mut good = seal();
+        good.owner = "damaged@LOCAL.TEST".into();
+        store.add(&good).unwrap();
+        let mut bad = good.clone();
+        bad.id = SealId::from_bytes([1; 16]);
+        bad.name = "damaged".into();
+        store.add(&bad).unwrap();
+        let path = store.seal_path(&bad.id);
+        fs::write(&path, b"{").unwrap();
+        fs::write(store.dir.join("seal-not-an-id.json"), b"{}").unwrap();
+        let owned = || [Subject::Owner(good.owner.clone())];
+        assert_eq!(listed(&store, owned()), [good.clone()]);
+        drop(store);
+
+        let store = Store::open(&dir, REALM).unwrap();
+        assert_eq!(listed(&store, owned()), [good.clone()]);
+        assert!(store.record(&bad.id).is_err());
+        assert!(store.count(&bad.id, None, None).is_err());
+        assert!(store.replace(&bad).is_err());
+        assert!(store.add(&bad).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        let mut another = bad.clone();
+        another.id = SealId::from_bytes([2; 16]);
+        another.name = "another".into();
+        store.add(&another).unwrap();
+        fs::copy(store.seal_path(&good.id), &path).unwrap();
+        assert!(store.record(&bad.id).is_err());
+        assert_eq!(store.count(&good.id, None, None).unwrap(), Use::Counted);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sharing_and_approval_indexes_follow_edits_and_reopen() {
+        let dir = temp("index");
+        let store = Store::open(&dir, REALM).unwrap();
+        let mut seal = seal();
+        seal.owner = "indexed@LOCAL.TEST".into();
+        seal.members.users.push("bob@LOCAL.TEST".into());
+        seal.managers.groups.push("operators".into());
+        store.add(&seal).unwrap();
+        let shared = || {
+            [
+                Subject::Shared("user:bob@LOCAL.TEST".into()),
+                Subject::Shared("group:operators".into()),
+            ]
+        };
+        let approved = || [Subject::Approver("group:operators".into())];
+        assert_eq!(listed(&store, shared()), [seal.clone()]);
+        assert_eq!(listed(&store, approved()), Vec::<Seal>::new());
+        seal.members.users.clear();
+        seal.policy.approvals = Some(kuipa_enroll::seal::Approvals {
+            m: 1,
+            from: std::mem::take(&mut seal.managers),
+            window: None,
+            uses: None,
+        });
+        store.replace(&seal).unwrap();
+        assert_eq!(listed(&store, shared()), Vec::<Seal>::new());
+        assert_eq!(listed(&store, approved()), [seal.clone()]);
+        drop(store);
+
+        let store = Store::open(&dir, REALM).unwrap();
+        assert_eq!(listed(&store, shared()), Vec::<Seal>::new());
+        assert_eq!(listed(&store, approved()), [seal]);
         fs::remove_dir_all(dir).unwrap();
     }
 
