@@ -199,6 +199,28 @@ branch of ci-freeipa. It needs `/dev/kvm`, podman and qemu, which the GitHub run
 a workstation with those, run `freeipa-env up` on the preset, then
 `upgrade-kuipa.sh WORKDIR RPMDIR`, then `freeipa-env run` and `down`.
 
+## The localkdc test
+
+Two scripts in `contrib/localkdc` test the standalone mode
+([Deploying](../realm/deploy.md#standalone-host-with-localkdc)). Neither is
+a `local-ci.sh` job or runs in GitHub Actions.
+
+- `local-kdc.sh` runs kuipad with a throwaway MIT KDC as a regular user, in
+  seconds, on any host with `systemd-userdbd` and MIT Kerberos 1.22 or later.
+- `vm-test.sh [WORKDIR]` builds the working tree and tests it with Fedora's
+  localkdc on two qemu VMs from ci-freeipa (`vm.yaml`), one with a software
+  TPM and one without. It covers setup both ways, sharing, overlapping
+  requests, missing accounts and services, `retire-local`, a reboot and
+  recovery after TPM loss, with SELinux enforcing.
+
+`vm-test.sh` needs a Fedora 45 host with `/dev/kvm`, `qemu`, `swtpm`,
+`edk2-ovmf` and `selinux-policy-devel`, and a ci-freeipa checkout next to
+kuipa's (or `FREEIPA_ENV=/path/to/env/freeipa-env`). It removes the VMs at the
+end; `KEEP=1` leaves them running and prints how to reach and remove them. The
+logs stay in `WORKDIR` (default: a new directory in `~/tmp`). It copies files
+onto the VMs, so it does not test the RPMs, and `vm-localkdc.cil` adds rules
+that Fedora's localkdc policy lacks.
+
 ## Options
 
 | Option | Effect |
