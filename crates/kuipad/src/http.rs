@@ -729,8 +729,12 @@ async fn recover(
     .await;
     match result {
         Ok(Ok(body)) => binary(body, "application/vnd.ipa-ku.rec-rsp"),
+        Ok(Err((status @ StatusCode::TOO_MANY_REQUESTS, reason))) => {
+            tracing::warn!("{what}: rate limited ({reason})");
+            status.into_response()
+        }
         Ok(Err((status, reason))) => {
-            tracing::warn!("{what}: {status}: {reason}");
+            tracing::warn!("{what}: {reason}");
             status.into_response()
         }
         Err(e) => refused(&what, &e),
