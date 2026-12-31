@@ -199,9 +199,22 @@ pub fn local_router(mut app: App) -> Router {
             if app.limiter.check_source(Some(&uid.to_string())).is_err() {
                 return StatusCode::TOO_MANY_REQUESTS.into_response();
             }
-            next.run(req).await
+            LOCAL_UID.scope(uid, next.run(req)).await
         },
     ))
+}
+
+tokio::task_local! { static LOCAL_UID: u32; }
+
+/// Carry kernel credentials into the blocking pool, never via an HTTP header.
+fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let peer = LOCAL_UID.try_with(|uid| *uid).ok();
+    tokio::task::spawn_blocking(move || match peer {
+        Some(uid) => crate::local::with_peer(uid, work),
+        None => work(),
+    })
 }
 
 fn routes(app: Arc<App>, local: bool) -> Router {
@@ -644,7 +657,7 @@ async fn exchange(
     } else {
         None
     };
-    let result = tokio::task::spawn_blocking({
+    let result = blocking({
         let app = app.clone();
         move || {
             let _guard = app.local_transaction.as_ref().map(crate::lock);
@@ -698,7 +711,7 @@ async fn recover(
     if let Err(status) = admit_for(&app, &what, None, &headers) {
         return status.into_response();
     }
-    let result = tokio::task::spawn_blocking(move || {
+    let result = blocking(move || {
         let _guard = app.local_transaction.as_ref().map(crate::lock);
         let limited = std::cell::Cell::new(false);
         let admit = |opener: &kuipa_enroll::keytab::Principal| {
