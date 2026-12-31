@@ -108,6 +108,8 @@ pub struct Config {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalConfig {
+    /// Permit an explicitly provisioned plaintext store instead of TPM2.
+    pub allow_plaintext_keys: bool,
     /// Additional UNIX callers per configured service. Root is always allowed.
     pub service_uids: std::collections::BTreeMap<String, Vec<u32>>,
     /// UNIX group allowed to administer seals.
