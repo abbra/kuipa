@@ -108,6 +108,8 @@ pub struct Config {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalConfig {
+    /// Additional UNIX callers per configured service. Root is always allowed.
+    pub service_uids: std::collections::BTreeMap<String, Vec<u32>>,
     /// UNIX group allowed to administer seals.
     pub admin_group: Option<String>,
     /// Exact Kerberos service principals allowed in addition to regular users.
@@ -313,6 +315,13 @@ impl Config {
                 || self.service != format!("ipa-ku@{}", self.server)
             {
                 return Err("local service principal does not match server and realm".into());
+            }
+            if local
+                .service_uids
+                .keys()
+                .any(|s| !local.services.contains(s))
+            {
+                return Err("service_uids requires a listed local service".into());
             }
             for service in &local.services {
                 let p: kuipa_enroll::keytab::Principal = service.parse()?;
