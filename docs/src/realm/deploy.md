@@ -42,17 +42,8 @@ snapshot.
 `/var/lib/kuipad-local/.protection` records which protection the keys must
 have. The daemon and its key commands refuse to run if it is missing or
 disagrees with the keys, so losing `.tpm2` cannot go unnoticed. Setup writes
-it. **A host set up before this file existed must add it before upgrading**,
-or the service does not start. Decide from what you expect, not from what is
-on disk. For TPM2-sealed keys, as root:
-
-```sh
-(umask 077; echo tpm2 > /var/lib/kuipad-local/.protection)
-```
-
-For keys kept in plaintext write `plaintext` instead. After the upgrade, not
-before (older versions reject the option), set `"allow_plaintext_keys":true`
-in the `local` object and restart `kuipad-local.service`.
+it: `tpm2`, or `plaintext` together with `"allow_plaintext_keys":true` in the
+`local` object.
 
 `lkdcctl` configures MIT Kerberos to reach `/run/localkdc/kdc.sock`.
 Clients talk separately to `/run/kuipad-local.sock`; the daemon accepts
