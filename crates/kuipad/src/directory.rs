@@ -1240,14 +1240,18 @@ impl Directory for LdapDirectory {
     fn purge_leases(&self, before: u64) -> Result<Vec<String>, DirectoryError> {
         let mut conn = self.service_conn()?;
         let base = format!("cn=computers,cn=accounts,{}", self.cfg.basedn);
-        let leased = conn.search(
+        // Every leased host also has a hex voucher salt, and any salt is >= 0.
+        // Do not search by the lease itself: on its first use of an index with
+        // an ordering rule, 389-ds holds the index lock while it waits for the
+        // write transaction, and deadlocks with a write that needs that lock.
+        let joined = conn.search(
             &base,
             Scope::OneLevel,
-            &format!("({LEASE_ATTR}=*)"),
+            &format!("({VOUCHER_SPENT_ATTR}>=0)"),
             &["fqdn", LEASE_ATTR],
         )?;
         let mut gone = Vec::new();
-        for entry in leased {
+        for entry in joined {
             if Self::lease_end(&entry).is_some_and(|end| end < before) {
                 // The entry carries its keys and escrow bindings; the
                 // directory's referential integrity drops its group
