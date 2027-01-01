@@ -50,8 +50,8 @@ Two decisions drive everything else:
 * **Equality indexing.** The daemon equality-searches: `ipaKUSealOwner`
   (`seals_of`), `ipaKUSealManager`, `ipaKUSealMember`,
   `ipaKUSealDepositor`, `ipaKUSealApprover` (`seals_shared_with`,
-  `seals_approved_by`), `ipaKUVoucherSpent` (spent-salt check),
-  `ipaKULease` (presence for purge). `ipaKUServerEscrowKey` is searched
+  `seals_approved_by`), `ipaKUVoucherSpent` (spent-salt check, and as a
+  range for the lease purge). `ipaKUServerEscrowKey` is searched
   by presence over `cn=masters`. TODO.md explicitly requires
   `ipaKUSealApprover` and `ipaKUSealDepositor` indexed for equality.
   All `caseExactMatch` attributes are indexable with `eq`; the index
@@ -650,7 +650,9 @@ dn: cn=ipaKUServerEscrowKey,cn=index,...   nsIndexType: pres
 
 The escrow-binding indexes serve `escrow_allowed`, which the daemon
 answers per unlock; without them every unlock is a full entry scan of
-the binding set. The lease presence index serves the purge sweep.
+the binding set. The purge sweep finds leased hosts by the range
+`(ipaKUVoucherSpent>=0)`, not by `ipaKULease`: 389-ds can deadlock on the
+first use of an index whose attribute has an ordering rule.
 
 ## 6. Attributes deliberately NOT defined
 
