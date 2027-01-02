@@ -809,8 +809,18 @@ aci: (target = "ldap:///cn=*,cn=vouchers,cn=kuipa,cn=etc,$SUFFIX")
   userdn = "ldap:///$KUIPA_DAEMONS";)
 ```
 
-`krbPrincipalKey` write is what `KEYTAB_GET` checks, exactly as the
-join extended operation does for a self-enrolling host.
+`KEYTAB_GET` checks the virtual attribute `ipaProtectedOperation;write_keys`,
+not `krbPrincipalKey`. The daemon gets it only on hosts that carry a voucher
+salt:
+
+```
+aci: (target = "ldap:///fqdn=*,cn=computers,cn=accounts,$SUFFIX")
+  (targetfilter = "(ipaKUVoucherSpent=*)")
+  (targetattr = "ipaProtectedOperation;write_keys")
+  (version 3.0; acl "kuipa daemons create the keys of voucher hosts";
+  allow (write)
+  userdn = "ldap:///$KUIPA_DAEMONS";)
+```
 
 **Lease purge** — the delete right is narrowed by `targetfilter` to
 entries carrying the lease, which only the daemon sets

@@ -1725,6 +1725,8 @@ impl Directory for LdapDirectory {
                         "krbprincipalaux",
                         "krbprincipal",
                         "ieee802device",
+                        // Permits the salt and the lease.
+                        ESCROW_CLASS,
                     ],
                 ),
                 Attr::new("fqdn", [fqdn]),

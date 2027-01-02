@@ -15,10 +15,9 @@ libraries only through the borrowed FFI crates. No RustCrypto crates
 ## Verification
 
 - [ ] Run the rest of the daemon's `LdapDirectory` against a real FreeIPA
-      server. CI (`contrib/ci/freeipa/`) covers OTP and ticket joins,
-      escrow bindings, seals, approvals and trusts. Remaining: voucher
-      joins (host entry, host group, `ipaKUVoucherSpent`) and leases; the
-      staging attributes and staged-key expiry; recovery codes, shards and
+      server. CI (`contrib/ci/freeipa/`) covers OTP, ticket and
+      voucher joins, leases, escrow bindings, seals, approvals and trusts.
+      Remaining: the staging attributes and staged-key expiry; recovery codes, shards and
       deposits; passkeys; failover and changes made on two servers at once
       (§11.4); a check that servers vouch for each other through the
       anchor exchange (§4.2).

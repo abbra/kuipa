@@ -84,7 +84,7 @@ automation that should not hold an admin password.
 instance a single-use **voucher** for one host name: the issuer signs it
 without seeing what it signs, and the server spends it once.
 
-**Status:** works; not yet run against a real FreeIPA server. See
+**Status:** works. See
 [Cloud virtual machines](scenarios/cloud.md).
 
 ### Prepare hosts that join without a network
