@@ -61,7 +61,7 @@ Qx3l…                                       1798761600
 
 ### Join instances from an autoscaler with vouchers
 
-**available** (not yet run against a FreeIPA server)
+**available**
 
 An autoscaling group needs each new instance to join the realm without an
 administrator. A voucher authorizes one hostname, optionally in a host group.
@@ -371,7 +371,7 @@ What you get, and what it rests on:
 | you want to | use | status |
 |---|---|---|
 | ship the realm's trust in an image | pinned anchors in `/etc/ipa/ku-anchors` | available |
-| join instances from an autoscaler | vouchers, bound to the instance where possible | available, not yet run against a FreeIPA server |
+| join instances from an autoscaler | vouchers, bound to the instance where possible | available |
 | join without network access at first boot | staged bundles (mode B for clouds) | needs FreeIPA |
 | keep the host identity out of snapshots | `kuipa protect`, monthly rotation | available |
 | protect service keytabs | `kuipa protect --keytab` | available |
